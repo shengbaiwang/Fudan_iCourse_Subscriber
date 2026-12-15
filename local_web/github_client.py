@@ -196,6 +196,12 @@ class GitHubClient:
     def default_branch(self) -> str:
         return str(self._json(self._repo_path)["default_branch"])
 
+    def comparison_run(self, request_id: str) -> dict | None:
+        data = self._json(f"{self._repo_path}/actions/workflows/single_run.yml/runs"
+                          "?event=workflow_dispatch&per_page=100")
+        return next((run for run in data["workflow_runs"]
+                     if run.get("display_title") == f"compare-{request_id}"), None)
+
     def talk_workflow_run(self, talk_id: str, request_id: str, requested_at: str = "") -> dict | None:
         title = f"talk-{talk_id}-{request_id}"
         # GitHub may suppress run-name while a new workflow awaits approval.

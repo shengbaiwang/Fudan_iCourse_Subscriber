@@ -55,7 +55,12 @@ class MacOSKeychainStore:
         from .state import RuntimeCredentials
 
         service = self._service(settings)
-        values = {account: self._read(service, account) for account in ACCOUNTS}
+        try:
+            values = {account: self._read(service, account) for account in ACCOUNTS}
+        except subprocess.TimeoutExpired:
+            # Do not abort the entire desktop service if macOS is busy.
+            # Leave all saved credentials intact for the next connection.
+            return None
         if not all(values.values()):
             return None
         return RuntimeCredentials(

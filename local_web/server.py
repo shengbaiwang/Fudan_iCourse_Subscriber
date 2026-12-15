@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import atexit
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -211,6 +212,7 @@ class ComparisonModel(BaseModel):
 
 
 class ComparisonRequest(BaseModel):
+    target: Literal["local", "cloud"] = "local"
     models: list[ComparisonModel] = Field(min_length=1, max_length=20)
     api_key: SecretStr = SecretStr("")
 
@@ -293,13 +295,31 @@ def create_app(
     uploads = talk_uploads or TalkUploadQueue(talks, _upload_client)
     cloud = TalkCloudSync(talks, uploads, lambda: client(), lambda: runtime.credentials)
 
+    # Serve the desktop UI and status before decrypting the course mirror.
+    # Never reconcile the vault against an incomplete course index.
+    deferred = bool(startup_progress and runtime.credentials and db.persistent_db_path.is_file())
+    ready = asyncio.Event()
+    unlock_percent = 0
+
+    async def restore_desktop():
+        try:
+            await run_in_threadpool(restore_library)
+            shared_notes.start()
+            schedule_auto_update()
+        finally:
+            ready.set()
+
     @asynccontextmanager
     async def lifespan(_app):
         cloud.start()
-        shared_notes.start()
+        restore = asyncio.create_task(restore_desktop()) if deferred else None
+        if not deferred:
+            shared_notes.start()
         try:
             yield
         finally:
+            if restore:
+                await restore
             shared_notes.close()
             comparisons.close()
             local_runs.close()
@@ -325,18 +345,14 @@ def create_app(
     app.state.shared_notes = shared_notes
     atexit.register(db.close)
     atexit.register(local_runs.close)
-    if runtime.credentials:
+
+    def restore_library():
+        def report(percent: int):
+            nonlocal unlock_percent
+            unlock_percent = percent
+
         try:
-            if startup_progress:
-                startup_progress("unlock 0")
-                last = 0
-
-                def report(percent: int):
-                    nonlocal last
-                    if percent >= last + 5 or percent == 100:
-                        startup_progress(f"unlock {percent}")
-                        last = percent
-
+            if deferred:
                 db.unlock_persistent(runtime.credentials, progress=report)
             else:
                 db.unlock_persistent(runtime.credentials)
@@ -345,6 +361,8 @@ def create_app(
         except (OSError, ValueError) as exc:
             runtime.last_sync_error = str(exc)
 
+    if runtime.credentials and not deferred:
+        restore_library()
     if startup_progress:
         startup_progress("prepare")
     auto_update_lock = threading.Lock()
@@ -356,6 +374,9 @@ def create_app(
         if desktop_token and request.url.path.startswith("/api/"):
             if not secrets.compare_digest(request.headers.get("X-Sea-Session", ""), desktop_token):
                 return JSONResponse({"detail": "请从丰饶之海应用打开资料库"}, status_code=403)
+        if deferred and request.url.path.startswith("/api/") and request.url.path not in {
+                "/api/local/status", "/api/local/model-providers"}:
+            await ready.wait()
         response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
@@ -569,7 +590,8 @@ def create_app(
         result: dict[str, Any] = {
             "version": __version__,
             "configured": runtime.credentials is not None,
-            "database_ready": db.db_path.is_file(),
+            "database_ready": db.db_path.is_file() and (not deferred or ready.is_set()),
+            "unlock_percent": unlock_percent if deferred and not ready.is_set() else None,
             "repository": runtime.settings.as_dict(),
             "last_sync_error": runtime.last_sync_error,
             "keychain_available": runtime.keychain_available,
@@ -579,7 +601,7 @@ def create_app(
                 "last_checked_at": runtime.last_auto_update_at,
             },
         }
-        if db.db_path.is_file():
+        if result["database_ready"]:
             result["database"] = await run_in_threadpool(db.stats)
         return result
 
@@ -1169,9 +1191,15 @@ def create_app(
         if not transcript:
             raise HTTPException(status_code=409, detail="没有可用转写文本")
         try:
-            raw = await run_in_threadpool(client().repository_variable, "MODEL_PROVIDERS_JSON")
+            gh = client()
+            cloud_target = payload.target == "cloud"
+            if cloud_target and (source != "lecture" or payload.api_key.get_secret_value()
+                                 or runtime.settings.branch != "data" or "," in source_id):
+                raise ValueError("云端盲测只支持 data 分支的单个课次，不能上传本机密钥")
+            raw = await run_in_threadpool(gh.repository_variable, "MODEL_PROVIDERS_JSON")
             document = validate_model_config(raw or DEFAULT_MODEL_PROVIDERS)
             enabled = {p["name"]: p for p in document["providers"] if p["enabled"]}
+            secrets = await run_in_threadpool(gh.repository_secret_names) if cloud_target else set()
             providers, seen = [], set()
             for selection in payload.models:
                 identity = (selection.provider, selection.model)
@@ -1181,13 +1209,27 @@ def create_app(
                 provider = enabled.get(selection.provider)
                 if not provider or selection.model not in provider["models"]:
                     raise ValueError(f"模型未启用或未保存：{selection.provider}/{selection.model}")
+                if cloud_target:
+                    if provider["api_key_env"] not in secrets:
+                        raise ValueError(f"{selection.provider} 缺少 GitHub 密钥，请在模型管理中保存或切换到本机")
+                    providers.append({"name": selection.provider, "models": [selection.model]})
+                    continue
                 key = payload.api_key.get_secret_value().strip() if selection.provider == payload.models[0].provider else ""
-                key = key or os.environ.get(provider["api_key_env"], "") or LocalAPIKeychain().load(provider)
+                key = key or os.environ.get(provider["api_key_env"], "") or await run_in_threadpool(LocalAPIKeychain().load, provider)
                 if not key:
-                    raise ValueError(f"请先保存 {selection.provider} 的本机 API Key，或在本轮输入该供应商的 Key")
+                    raise ValueError(f"本机没有 {selection.provider} 密钥。请在本轮输入该服务商的 Key，或将其单独选中后再输入")
                 providers.append({"name": provider["name"], "base_url": provider["default_base_url"],
                                   "models": [selection.model], "api_key": key,
                                   **({"generation": provider["generation"]} if "generation" in provider else {})})
+            if cloud_target:
+                def sync_comparison():
+                    if runtime.credentials is not credentials:
+                        raise ValueError("账户已变化")
+                    db.sync(gh, "data", credentials)
+                    runtime.commit_sha = db.commit_sha
+                    runtime.database_path = db.db_path
+                launched = comparisons.submit(source, source_id, providers, "", "", sync_comparison, cloud=gh)
+                return {"jobs": launched, "model_policy": "selected-models"}
             pages = [p for p in item.get("ppt_pages", []) if p.get("ocr_status", "done") == "done"] if source == "lecture" else []
             material, _mode = assemble(transcript, None, pages)
             title = str(item.get("course_title") or item.get("custom_title") or item.get("title") or "未命名讲座")
@@ -1596,7 +1638,8 @@ def create_app(
     # ``create_app`` is called once by the local console process.  Start its
     # one background freshness check here, rather than from the status route
     # that the browser polls while the check is running.
-    schedule_auto_update()
+    if not deferred:
+        schedule_auto_update()
     app.mount("/", StaticFiles(directory=static_dir, html=True), name="local-static")
     return app
 

@@ -228,3 +228,30 @@ def test_restart_resumes_reserved_dispatches_before_waiting_uploads(tmp_path):
     wait_for(lambda: not queue.is_active(ids[0]))
     assert len(cloud.dispatches) == 3
     queue.close()
+
+
+def test_cloud_comparison_never_reads_or_uploads_local_key(env, monkeypatch):
+    client, app, manager, store, state = env
+    url = "/api/local/comparisons/lecture/l"
+    payload = {"target":"cloud", "models":[{"provider":"test", "model":"new"}]}
+    from local_web import server
+    github = server.GitHubClient.return_value
+    dispatches = []
+    github.repository_secret_names = lambda: {"LLM_TEST_API_KEY"}
+    github.dispatch_workflow = lambda workflow, **kw: dispatches.append((workflow, kw))
+    github.comparison_run = lambda rid: {"id": 7, "status":"completed", "conclusion":"success"}
+    with patch("local_web.server.LocalAPIKeychain.load", side_effect=AssertionError()), \
+            patch.object(manager, "sync") as sync:
+        assert client.post(url, json={**payload, "api_key":"private"}).status_code == 400
+        assert not dispatches
+        assert client.post(url, json=payload).status_code == 200
+        wait_for(lambda: not app.state.comparisons.is_running("lecture", "l"))
+        row, = client.get(url).json()["jobs"]
+        assert row["status"] == "completed" and row["run_id"] == 7
+        assert dispatches == [("single_run.yml", {"ref":"main","inputs":{
+            "comparison_id":row["id"],"resummarize_sub_ids":"l",
+            "summary_provider":"test","summary_model":"new"}})]
+        sync.assert_called_once_with(github, "data", state.credentials)
+        github.repository_secret_names = lambda: set()
+        assert client.post(url, json=payload).status_code == 400
+        assert len(dispatches) == 1

@@ -383,6 +383,10 @@ async function refreshStatus() {
   $("#setup").classList.toggle("hidden", workspaceOpen);
   for (const id of ["dashboard", "app-header", "app-sidebar", "mobile-nav"]) $("#" + id)?.classList.toggle("hidden", !workspaceOpen);
   document.body.classList.toggle("workspace-open", workspaceOpen);
+  if (statusState.unlock_percent != null) {
+    $("#connection").textContent = `正在解锁课程资料 · ${statusState.unlock_percent}%`;
+    $("#note-count").textContent = "正在读取笔记…";
+  }
   renderStats(statusState.database);
   $("#stats").classList.toggle("hidden", !statusState.database_ready);
   if (workspaceOpen && !statusState.configured && !isPages) {
@@ -399,9 +403,7 @@ async function refreshStatus() {
   // Rebuild the library only on first load or when the data commit changes,
   // so background polling does not interrupt editing or dragging.
   if (statusState.database_ready && loadedLibraryIdentity !== libraryIdentity) {
-    await loadCourseZones();
-    await loadLectureNames();
-    await loadLectureHolidays();
+    await Promise.all([loadCourseZones(), loadLectureNames(), loadLectureHolidays()]);
     await loadCourses();
     await refreshVisibleNotes();
     loadedLibraryIdentity = libraryIdentity;
@@ -411,7 +413,7 @@ async function refreshStatus() {
     showView(activeView, {preserveDrawer: true});
   }
   clearTimeout(updatePollTimer);
-  if (statusState.configured && updateState === "checking") {
+  if (statusState.configured && (statusState.unlock_percent != null || updateState === "checking")) {
     updatePollTimer = setTimeout(() => refreshStatus().catch((error) => message(error.message, true)), 1200);
   }
 }
@@ -2364,6 +2366,9 @@ function openBlindCompare() {
     message("请先打开一篇课次或讲座笔记。", true);
     return;
   }
+  $("#blind-api-key").value = "";
+  rerunModelOptions = [];
+  $("#blind-model-list").replaceChildren();
   // 单版本也可进入：选择模型生成新版本，再与历史笔记比较。
   blindCompare = {
     ...payload,
@@ -2371,6 +2376,7 @@ function openBlindCompare() {
     preferredKey: null,
     mode: "blind",
     generating: false,
+    target: "local",
     selectedModels: new Set(),
     includedKeys: new Set(payload.versions.map(version => version.key)),
     jobs: [],
@@ -2386,12 +2392,17 @@ function openBlindCompare() {
 }
 
 async function ensureBlindModelOptions() {
-  if (blindCompare) blindCompare.modelError = "";
+  const session = blindCompare;
+  if (session) session.modelError = "";
   if (isPages) {
     await loadGenerationOrder("#blind-model-list", true);
     $("#blind-generate-description").textContent = "网页版按已保存的模型顺序生成；桌面版可选择本轮对比模型。";
   } else {
     const result = await api("/api/local/model-providers");
+    if (!session || session !== blindCompare) return;
+    session.canCloud = session.source === "lecture" && statusState?.repository?.branch === "data";
+    session.cloudProviders = new Set(result.providers.filter(p => p.api_key_configured).map(p => p.name));
+    if (!session.targetChosen && session.canCloud && session.cloudProviders.size) session.target = "cloud";
     rerunModelOptions = (result.providers || []).filter(p => p.enabled)
       .flatMap(p => (p.models || []).map(model => ({provider: String(p.name), model: String(model)})));
     if (!rerunModelOptions.length) throw new Error("请先在模型与 API 中添加并启用模型。");
@@ -2416,8 +2427,11 @@ function renderBlindModelChoices() {
     check.type = "checkbox";
     check.checked = blindCompare.selectedModels.has(key);
     check.onchange = () => {
+      const previous = [...blindCompare.selectedModels][0];
       if (check.checked) blindCompare.selectedModels.add(key);
       else blindCompare.selectedModels.delete(key);
+      if (previous !== [...blindCompare.selectedModels][0]) $("#blind-api-key").value = "";
+      blindCompare.submitError = "";
       renderBlindGeneratePanel();
     };
     label.append(check, document.createTextNode(`${option.provider} / ${option.model}`));
@@ -2437,15 +2451,26 @@ function renderBlindGeneratePanel() {
   const selected = blindCompare?.selectedModels.size || 0;
   button.disabled = !rerunModelOptions.length || (!isPages && !selected) || busy;
   button.textContent = busy ? "生成中…" : isPages ? "按模型顺序重新生成" : `生成所选模型的笔记${selected ? `（${selected}）` : ""}`;
-  $("#blind-api-keys").classList.toggle("hidden", isPages);
+  const cloud = blindCompare?.target === "cloud";
+  $("#blind-target-field").classList.toggle("hidden", !blindCompare?.canCloud);
+  $("#blind-target").value = cloud ? "cloud" : "local";
+  $("#blind-target").disabled = Boolean(busy);
+  $("#blind-api-keys").classList.toggle("hidden", isPages || cloud || !selected);
+  const missing = cloud ? [...blindCompare.selectedModels].map(key => JSON.parse(key).provider)
+    .find(name => !blindCompare.cloudProviders.has(name)) : null;
+  if (missing) button.disabled = true;
+  const error = $("#blind-error");
+  error.textContent = blindCompare?.submitError || (missing ? `${missing} 未配置 GitHub 密钥。请切换到本机或在模型管理中保存密钥。` : "");
+  error.classList.toggle("hidden", !error.textContent);
   const first = blindCompare && [...blindCompare.selectedModels][0];
-  $("#blind-key-label").textContent = `${first ? JSON.parse(first).provider : "所选首个供应商"} API Key（可选，仅本轮使用）`;
+  $("#blind-key-label").textContent = `${first ? JSON.parse(first).provider : "所选首个供应商"} API Key（未存本机钥匙串时必填，仅本轮使用）`;
   $("#blind-refresh-versions").disabled = Boolean(blindCompare?.generating);
   $("#blind-generate-hint").textContent = blindCompare?.modelError || (talkBusy
     ? "正在按模型设置顺序生成，完成后自动载入。"
     : isPages ? "每次生成一份笔记，历史版本会保留。" : blindJobsBusy()
       ? "正在后台生成。本轮完成后统一匿名洗牌，可切换页面继续使用。"
-      : "勾选本轮模型；在「模型与 API」保存新模型后，点击「刷新模型」即可选择。本轮使用本机 Key。");
+      : cloud ? "使用云端已有的课次转写和课件，每个选中模型调用一次。保留原笔记，结果同步后自动加入盲测。"
+      : "本机无法读取 GitHub 密钥。临时密钥仅用于第一家服务商，其他服务商需已在本机配置。");
   const jobs = $("#blind-job-list");
   jobs.replaceChildren();
   (blindCompare?.jobs || []).forEach(job => {
@@ -2453,13 +2478,19 @@ function renderBlindGeneratePanel() {
     row.className = "blind-job";
     const text = document.createElement("span");
     text.textContent = `${job.provider} / ${job.model} · ${{queued:"排队中",running:"生成中",completed:"已完成",failed:"失败",cancelled:"已停止"}[job.status] || job.status}`;
+    if (job.target === "cloud") text.textContent += job.run_id ? ` · 云端任务 #${job.run_id}` : " · 云端";
+    if (job.sync_pending) text.textContent += " · 云端已生成，请检查更新以同步，无需重新生成";
     row.append(text);
     if (job.status === "failed") {
       const retry = document.createElement("button");
       retry.type = "button";
       retry.textContent = "重试此模型";
       retry.disabled = busy;
-      retry.onclick = () => submitBlindGenerate([{provider:job.provider, model:job.model}]);
+      retry.onclick = () => {
+        if (job.target !== blindCompare.target || job.provider !== (first && JSON.parse(first).provider)) $("#blind-api-key").value = "";
+        blindCompare.target = job.target || "local";
+        submitBlindGenerate([{provider:job.provider, model:job.model}]);
+      };
       row.append(retry);
       const error = document.createElement("p");
       error.className = "meta";
@@ -2554,12 +2585,13 @@ async function submitBlindGenerate(retryModels = null) {
   const selected = retryModels || [...session.selectedModels].map(key => JSON.parse(key));
   if (!isPages && !selected.length) return;
   session.refreshSerial = (session.refreshSerial || 0) + 1;
+  session.submitError = "";
   blindCompare.generating = true;
   renderBlindGeneratePanel();
   try {
     if (!isPages) {
       const result = await api(`/api/local/comparisons/${session.source}/${encodeURIComponent(session.sourceId)}`, {
-        method: "POST", body: JSON.stringify({models:selected, api_key:$("#blind-api-key").value.trim()}),
+        method: "POST", body: JSON.stringify({models:selected, target:session.target, api_key:session.target === "cloud" ? "" : $("#blind-api-key").value.trim()}),
       });
       if (blindCompare !== session) return;
       session.jobs = result.jobs || [];
@@ -2576,7 +2608,7 @@ async function submitBlindGenerate(retryModels = null) {
     }
     message(isPages ? "已提交，新笔记会自动载入。" : "已加入后台任务，每个所选模型各生成一份笔记。");
     await refreshBlindVersions();
-  } catch (error) { message(error.message, true); }
+  } catch (error) { session.submitError = error.message; }
   finally {
     session.generating = false;
     if (blindCompare !== session) return;
@@ -2715,7 +2747,7 @@ function renderBlindCompare(keepHistory = false) {
   const grid = $("#blind-grid");
   grid.replaceChildren();
   if (blindJobsBusy()) {
-    hint.textContent = "正在生成本轮对照笔记；完成后统一随机排列并隐藏模型身份。可以离开页面，稍后回来。";
+    hint.textContent = "正在生成对照笔记。完成后会随机排列并隐藏模型身份，可以离开页面，稍后回来。";
     $("#blind-history").classList.add("hidden");
     $("#blind-preference").classList.add("hidden");
     return;
@@ -5081,6 +5113,17 @@ $("#blind-compare-back").onclick = () => {
 };
 $("#blind-reshuffle").onclick = () => reshuffleBlindCompare();
 $("#blind-reveal-all").onclick = () => revealAllBlindVersions();
+$("#blind-target").onchange = event => {
+  blindCompare.target = event.target.value;
+  blindCompare.targetChosen = true;
+  blindCompare.submitError = "";
+  $("#blind-api-key").value = "";
+  renderBlindGeneratePanel();
+};
+$("#blind-api-key").oninput = () => {
+  blindCompare.submitError = "";
+  renderBlindGeneratePanel();
+};
 $("#blind-generate-button").onclick = () => submitBlindGenerate();
 $("#blind-refresh-models").onclick = async () => {
   try { await ensureBlindModelOptions(); }
@@ -5946,7 +5989,7 @@ async function refreshRunHistory(sources = isPages ? ["cloud"] : ["local", "clou
 }
 
 async function pollRunUpdates(force = false) {
-  if (!statusState?.configured || liveRefreshBusy || document.hidden && !force) return;
+  if (!statusState?.configured || statusState.unlock_percent != null || liveRefreshBusy || document.hidden && !force) return;
   liveRefreshBusy = true;
   try {
     const checkCloud = Date.now() - lastCloudCheck >= 15000 || force;

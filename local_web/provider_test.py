@@ -13,6 +13,10 @@ from src.ai.model_policy import is_openrouter, request_options
 from src.runtime.model_config import normalize_base_url
 
 
+# This module implements the connection-test endpoint, not a pytest suite.
+__test__ = False
+
+
 class ProviderTestError(RuntimeError):
     pass
 

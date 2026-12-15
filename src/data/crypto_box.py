@@ -122,6 +122,20 @@ def decrypt(blob: bytes, password: str,
     return unpad(cipher.decrypt(ct), AES.block_size)
 
 
+def encrypt_stream(source: BinaryIO, destination: BinaryIO, *, password: str) -> None:
+    """Write the same v2 format without allocating several copies of the library."""
+    salt = os.urandom(SALT_SIZE)
+    key, iv = _derive_key_iv(password, salt, NEW_ITERATIONS)
+    cipher = AES.new(key, AES.MODE_CBC, iv)
+    destination.write(MAGIC + salt)
+    while True:
+        block = source.read(1024 * 1024)
+        if len(block) < 1024 * 1024:
+            destination.write(cipher.encrypt(pad(block, AES.block_size)))
+            return
+        destination.write(cipher.encrypt(block))
+
+
 def decrypt_stream(source: BinaryIO, destination: BinaryIO, *,
                    password: str, progress: Callable[[int], None] | None = None) -> None:
     """Restore a v2 envelope to a private staging file. Discard it on any error."""

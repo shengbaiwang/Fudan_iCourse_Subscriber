@@ -10,6 +10,7 @@ final class SeaApplication: NSObject, NSApplicationDelegate, WKNavigationDelegat
     private var stopping = false
     private var quitting = false
     private var startupTimer: Timer?
+    private var retries = 0
     private var preferences: [String: String] = [:]
     private var preferencesWrite: DispatchWorkItem?
     private let token = UUID().uuidString
@@ -157,11 +158,43 @@ final class SeaApplication: NSObject, NSApplicationDelegate, WKNavigationDelegat
                let value = try? JSONSerialization.jsonObject(with:data) as? [String:String],
                let address = value["url"], let url = URL(string:address) {
                 baseURL = url
-                startupTimer?.invalidate()
-                web.load(URLRequest(url:url))
+                loadLibrary(url)
             }
         }
         if output.count > 10000 { output = String(output.suffix(10000)) }
+    }
+
+    private func loadLibrary(_ url: URL) {
+        startupTimer?.invalidate()
+        web.load(URLRequest(url: url))
+        startupTimer = Timer.scheduledTimer(withTimeInterval: 45, repeats: false) { [weak self] _ in
+            self?.recoverPage()
+        }
+    }
+
+    private func recoverPage() {
+        guard let url = baseURL, !quitting, !stopping else { return }
+        startupTimer?.invalidate()
+        guard retries < 2 else {
+            fail("本机服务已就绪，但界面未能加载。请重新打开应用。")
+            return
+        }
+        retries += 1
+        loadLibrary(url)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard let url = baseURL, webView.url?.host == url.host, webView.url?.port == url.port else { return }
+        startupTimer?.invalidate()
+        retries = 0
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        if (error as NSError).code != NSURLErrorCancelled { recoverPage() }
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        recoverPage()
     }
 
     private func fail(_ text: String) {

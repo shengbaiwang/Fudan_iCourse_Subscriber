@@ -266,13 +266,17 @@
           <strong>选择本轮对比模型</strong>
           <p id="blind-generate-description" class="meta">每个所选模型各生成一份，使用相同材料和提示词；失败可单独重试。会产生模型费用。</p>
           <div id="blind-model-list" class="blind-model-list" role="group" aria-label="本轮对比模型"></div>
-          <label id="blind-api-keys" class="blind-api-keys hidden"><span id="blind-key-label">所选首个供应商 API Key（可选）</span><input id="blind-api-key" type="password" autocomplete="off" placeholder="已存本机钥匙串时可留空"></label>
+          <label id="blind-target-field" class="hidden">生成位置
+            <select id="blind-target"><option value="cloud">云端 · 使用 GitHub 密钥</option><option value="local">本机 · 使用本机或临时密钥</option></select>
+          </label>
+          <label id="blind-api-keys" class="blind-api-keys hidden"><span id="blind-key-label">本机 API Key</span><input id="blind-api-key" type="password" autocomplete="off" placeholder="已存本机钥匙串时可留空"></label>
           <div class="blind-generate-row">
             <button id="blind-generate-button" class="primary" type="button" disabled>生成所选模型的笔记</button>
             <button id="blind-refresh-versions" type="button">刷新版本</button>
             <button id="blind-refresh-models" type="button">刷新模型</button>
           </div>
           <p id="blind-generate-hint" class="meta"></p>
+          <p id="blind-error" class="hidden" role="alert"></p>
           <div id="blind-job-list" aria-live="polite"></div>
         </section>
         <details id="blind-history" class="blind-history"><summary>选择参与对比的历史版本</summary><div id="blind-history-list"></div></details>

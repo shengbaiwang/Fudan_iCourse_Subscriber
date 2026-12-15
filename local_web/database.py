@@ -11,7 +11,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable
 
-from src.data.crypto_box import decrypt, decrypt_stream, derive_new_password, encrypt, is_json_obj, is_sqlite
+from src.data.crypto_box import decrypt, decrypt_stream, derive_new_password, encrypt, encrypt_stream, is_json_obj, is_sqlite
 from src.data.departments import normalize_department
 from src.data.terms import normalize_term, term_sort_key
 from src.data.sharder import reassemble_database
@@ -168,14 +168,15 @@ class DatabaseManager:
             raise DatabaseNotReady("没有可持久化的数据库")
         self.library_dir.mkdir(parents=True, exist_ok=True)
         password = derive_new_password(credentials.stuid, credentials.uispsw)
-        encrypted = encrypt(source.read_bytes(), password)
-        temporary = self.persistent_db_path.with_suffix(".next")
-        temporary.write_bytes(encrypted)
-        try:
-            os.chmod(temporary, 0o600)
-        except OSError:
-            pass
-        temporary.replace(self.persistent_db_path)
+        with tempfile.NamedTemporaryFile(dir=self.library_dir, delete=False) as target:
+            temporary = Path(target.name)
+            try:
+                with source.open("rb") as stream:
+                    encrypt_stream(stream, target, password=password)
+                target.close()
+                temporary.replace(self.persistent_db_path)
+            finally:
+                temporary.unlink(missing_ok=True)
         state_temp = self.persistent_state_path.with_suffix(".tmp")
         state_temp.write_text(
             json.dumps({"commit_sha": self.commit_sha or ""}, ensure_ascii=False) + "\n",

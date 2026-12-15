@@ -582,3 +582,7 @@ mark.user-highlight:hover { background:var(--hl-hover); }
 .blind-api-key-field input { margin-top:4px; }
 .blind-generate-row { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
 .blind-generate-row button { white-space:nowrap; }
+
+#blind-target-field { display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin-block:12px; }
+#blind-target-field select { width:auto; max-width:100%; }
+#blind-error { color:var(--danger, #c74343); overflow-wrap:anywhere; }

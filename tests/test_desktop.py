@@ -77,3 +77,66 @@ def test_large_library_unlock_is_streamed_and_atomic(tmp_path):
             assert not (database.db_path.parent / 'icourse.restore.db').exists()
     finally:
         database.close()
+
+
+def test_persist_streams_library_and_keeps_previous_file_on_failure(tmp_path):
+    import pytest
+    from src.data.crypto_box import decrypt, derive_new_password
+    from local_web.state import RuntimeCredentials
+    db = DatabaseManager(tmp_path)
+    cred = RuntimeCredentials("token", "student", "password")
+    try:
+        for size in (1024 * 1024, 1024 * 1024 + 3):
+            plain = b"x" * size
+            db.db_path.write_bytes(plain)
+            with patch.object(Path, "read_bytes", side_effect=AssertionError("whole library read")):
+                db._persist_encrypted(cred)
+            previous = db.persistent_db_path.read_bytes()
+            assert decrypt(previous, derive_new_password("student", "password")) == plain
+        with patch("local_web.database.encrypt_stream", side_effect=OSError("disk full")), pytest.raises(OSError):
+            db._persist_encrypted(cred)
+        assert db.persistent_db_path.read_bytes() == previous
+    finally:
+        db.close()
+
+
+def test_shell_available_while_desktop_library_unlocks(tmp_path):
+    import threading
+    from local_web.state import RuntimeCredentials
+    from local_web.github_client import GitHubAPIError
+    db = DatabaseManager(tmp_path)
+    db.library_dir.mkdir()
+    db.persistent_db_path.touch()
+    state = RuntimeState(store=SettingsStore(tmp_path), credential_store=NoCredentials())
+    state.credentials = RuntimeCredentials("token", "student", "password")
+    started, release = threading.Event(), threading.Event()
+
+    def slow_unlock(credentials, *, progress):
+        progress(35)
+        started.set()
+        assert release.wait(10)
+
+    try:
+        with patch.object(db, "unlock_persistent", side_effect=slow_unlock), \
+                patch.object(db, "sync", side_effect=GitHubAPIError(404, "offline")):
+            app = create_app(state=state, database=db, startup_progress=lambda _: None)
+            with TestClient(app) as client:
+                try:
+                    assert started.wait(3)
+                    assert client.get("/").status_code == 200
+                    assert client.get("/api/local/status").json()["unlock_percent"] == 35
+                finally:
+                    release.set()
+                assert client.get("/api/local/notebook").status_code == 200
+                assert client.get("/api/local/status").json()["unlock_percent"] is None
+    finally:
+        db.close()
+
+
+def test_keychain_timeout_does_not_abort_startup():
+    import subprocess
+    from local_web.keychain import MacOSKeychainStore
+    from local_web.state import RepositorySettings
+    store = MacOSKeychainStore()
+    with patch.object(store, "_read", side_effect=subprocess.TimeoutExpired("security", 10)):
+        assert store.load(RepositorySettings()) is None
