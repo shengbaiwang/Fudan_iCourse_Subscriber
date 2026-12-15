@@ -20,3 +20,21 @@ def ordered_ids(values: list[str]) -> list[str]:
            any(char.isspace() for char in value) for value in result):
         raise ValueError("课程或课次 ID 格式不正确")
     return result
+
+
+def rotate_courses(lectures):
+    """Take two lectures per course, retaining both user-defined orders."""
+    from collections import deque
+
+    groups = {}
+    for item in lectures:
+        groups.setdefault(item[0], deque()).append(item)
+    active = deque(groups.values())
+    ordered = []
+    while active:
+        course = active.popleft()
+        for _ in range(min(2, len(course))):
+            ordered.append(course.popleft())
+        if course:
+            active.append(course)
+    return ordered

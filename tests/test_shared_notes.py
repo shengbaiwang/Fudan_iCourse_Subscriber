@@ -61,7 +61,7 @@ def test_migration_nested_external_edit_move_rename_create_and_restart(vault):
     shared.library.move_note('personal', personal['id'], parent['id'], row['location_revision'])
     sync(shared)
     assert len([path for path in root.rglob('*.md') if '.sea' not in path.relative_to(root).parts]) == 3
-    assert (root / '近代中国史').is_dir()
+    assert (root / '09 课程来源/中国史/近代中国史').is_dir()
     path = note_path(root, shared, 'personal:' + personal['id'])
     assert path.parent.name == '历史研究'
     raw = path.read_text()
@@ -346,8 +346,8 @@ def test_existing_course_folder_does_not_gain_duplicate_level(vault):
     folder = shared.library.save_folder('近代中国史')
     shared.location('course-group:history', folder['id'])
     sync(shared)
-    assert note_path(root, shared, 'course:one').parent == root / '近代中国史'
-    assert len(shared.library.metadata()['folders']) == 1
+    assert note_path(root, shared, 'course:one').parent == root / '09 课程来源/中国史/近代中国史'
+    assert shared.library.get('course', 'one')['folder_id'] == folder['id']
 
 
 def test_legacy_export_cannot_duplicate_shared_vault(vault):
@@ -371,3 +371,92 @@ def test_incomplete_yaml_pauses_without_stopping_later_sync(vault):
     sync(shared)
     assert not shared.error
     assert shared.book.get(personal['id'])['body'].endswith('完成修改')
+
+
+def test_bulk_root_guard_precedes_writes(vault):
+    root, _, shared, _, _, _ = vault
+    folder = shared.library.save_folder('手稿')
+    for i in range(22):
+        row = shared.book.save(None, f'手稿 {i}', '内容')
+        shared.location('personal:' + row['id'], folder['id'])
+    sync(shared)
+    before = (root / '.sea/state.json').read_bytes()
+    with shared.book.connect() as db, db:
+        db.execute("UPDATE note_locations SET folder_id='' WHERE folder_id=?", (folder['id'],))
+    with pytest.raises(ValueError, match='向根目录移动'):
+        sync(shared)
+    assert before == (root / '.sea/state.json').read_bytes()
+    assert len(list((root / '手稿').glob('*.md'))) == 22
+
+
+def test_unknown_course_and_bracketed_rename(vault):
+    root, _, shared, _, _, database = vault
+    source = Database(str(database.db_path))
+    source.upsert_course('unknown', '未知课程', '教师')
+    source.insert_lecture('unknown-one','unknown','课次','2026-10-28')
+    source.update_summary('unknown-one','教学正文','fixture')
+    source.conn.close()
+    note = shared.book.save(None, '材料 [1234abcd]', '原文')
+    shared.book.save(None, '引用', '[[材料 [1234abcd]|阅读]]')
+    sync(shared)
+    assert note_path(root, shared, 'course:unknown-one').parent == root / '09 课程来源/待分类/未知课程'
+    shared.call(shared.save_personal, note['id'], '材料新题', '原文', note['revision'])
+    assert '[[材料新题|阅读]]' in (root / '引用.md').read_text()
+
+
+def test_managed_catalog_refuses_root_move_before_mutation(vault):
+    root, _, shared, _, _, _ = vault
+    sync(shared)
+    key = 'course:one'
+    path = note_path(root, shared, key)
+    # A migrated vault has stable index identities; simulate that flag only.
+    state_file = root / '.sea/state.json'
+    state = json.loads(state_file.read_text())
+    state.update(index_stamps={'page': 'verified'}, catalog={k:{} for k in state['notes']})
+    state_file.write_text(json.dumps(state))
+    row = shared.library.get('course', 'one')
+    with pytest.raises(ValueError, match='归档规则'):
+        shared.call(shared.library.move_note, 'course', 'one', '', row['location_revision'])
+    assert path.is_file()
+    assert shared.library.get('course', 'one')['folder_id'] == row['folder_id']
+
+
+def test_refresh_between_classification_and_publication_waits_for_next_pass(vault, monkeypatch):
+    root, _, shared, _, _, database = vault
+    sync(shared)
+    original = shared.folders
+
+    def refresh():
+        source = Database(str(database.db_path))
+        source.update_summary('pending', '同步途中新增的正文', 'fixture')
+        source.conn.close()
+        return original()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shared, 'folders', refresh)
+        sync(shared)
+    assert 'course:pending' not in shared.state['notes']
+    assert not any(f['id'] == 'course:pending' for f in shared.scan()[1].values())
+    sync(shared)
+    sync(shared)
+    assert note_path(root, shared, 'course:pending').parent == note_path(root, shared, 'course:one').parent
+    assert shared.state['notes']['course:pending']['folder_id']
+
+
+def test_managed_catalog_blocks_new_unrouted_source_before_first_write(vault, monkeypatch):
+    root, _, shared, _, _, database = vault
+    sync(shared)
+    manifest = root / '.sea/state.json'
+    state = json.loads(manifest.read_text())
+    state.update(index_stamps={'page': 'verified'}, catalog={k: {} for k in state['notes']})
+    manifest.write_text(json.dumps(state))
+    source = Database(str(database.db_path))
+    source.update_summary('pending', '新笔记', 'fixture')
+    source.conn.close()
+    with monkeypatch.context() as patch:
+        patch.setattr(shared, 'location', lambda *_: None)
+        with pytest.raises(ValueError, match='归档规则'):
+            sync(shared)
+    assert not any(f['id'] == 'course:pending' for f in shared.scan()[1].values())
+    sync(shared)
+    assert shared.state['notes']['course:pending']['folder_id']

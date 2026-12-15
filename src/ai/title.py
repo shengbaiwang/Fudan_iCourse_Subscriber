@@ -19,7 +19,28 @@ _TITLE_PREFIX_PATTERN = re.compile(r"^(标题|题目|课题|课题名)[:：]\s*"
 _WHITESPACE_PATTERN = re.compile(r"\s+")
 # 书名号（《》）不在此列：它们可能是标题中著作名的一部分（如“《折南漕议》研读”），
 # 不能无差别地从两端剥除，只在整标题被一对书名号包裹时才去除（见 clean_title）。
-_EDGE_MARKS = "「」『』“”‘’\"'<>*#、。：:，, "
+_EDGE_MARKS = "\"'<>*#、。：:，, "
+
+
+def balanced_title(text: str, limit: int = 180) -> str:
+    pairs = {'《': '》', '“': '”', '（': '）', '「': '」', '『': '』'}
+    text = re.sub(r'两个个$', '两个', text)
+    if len(text) > limit:
+        cut = text[:limit]
+        boundaries = list(re.finditer(r'[：，、；。！？\s]', cut))
+        text = cut[:boundaries[-1].start()] if boundaries and boundaries[-1].start() > limit // 3 else cut
+    for left, right in pairs.items():
+        balance = 0
+        for char in text:
+            if char == left:
+                balance += 1
+            elif char == right:
+                if balance == 0:
+                    text = left + text
+                else:
+                    balance -= 1
+        text += right * balance
+    return text
 
 
 def clean_title(raw: str | None, *, max_length: int = 30) -> str:
@@ -37,12 +58,13 @@ def clean_title(raw: str | None, *, max_length: int = 30) -> str:
     line = text.splitlines()[0].strip()
     line = _TITLE_PREFIX_PATTERN.sub("", line)
     line = line.strip(_EDGE_MARKS)
-    if line.startswith("《") and line.endswith("》"):
+    if any(line.startswith(a) and line.endswith(b) and line.count(a) == line.count(b) == 1
+           for a, b in [('《', '》'), ('「', '」'), ('『', '』')]):
         line = line[1:-1].strip(_EDGE_MARKS)
     line = _WHITESPACE_PATTERN.sub(" ", line).strip()
     if not line:
         return ""
-    return line[:max_length]
+    return balanced_title(line, max_length)
 
 
 def split_generated_title(summary: str | None) -> tuple[str, str]:

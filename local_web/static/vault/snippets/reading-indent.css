@@ -1,0 +1,12 @@
+/* Reading view: indent the first line by two Chinese character widths.
+   Disable reading-indent in Settings → Appearance to revert. */
+.markdown-preview-view p {
+  text-indent: 2em;
+}
+
+/* Keep structured content and standalone media aligned with their containers. */
+.markdown-preview-view :is(li, th, td, blockquote, .callout, .footnotes) p,
+.markdown-preview-view.sea-index p,
+.markdown-preview-view p:has(> :is(img, video, audio, svg, .image-embed, .internal-embed)) {
+  text-indent: 0;
+}

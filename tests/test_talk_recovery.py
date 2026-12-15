@@ -15,8 +15,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from local_web.github_client import GitHubAPIError, GitHubClient
-from local_web.talks import TalkStore, TalkUploadQueue, encrypt_talk_blob, decrypt_talk_blob, summarize_talk_text, TalkLLMError
+from local_web.github_client import GitHubAPIError, GitHubClient, TalkUploadGitHubClient
+from local_web.talks import TalkStore, TalkUploadQueue, encrypt_talk_blob, decrypt_talk_blob, summarize_talk_text, TalkLLMError, talk_upload_chunk_bytes
 from local_web.talk_cloud import TalkCloudSync
 from local_web.state import RuntimeCredentials
 from scripts import transcribe_talk as pipeline
@@ -31,6 +31,8 @@ class MemoryGitHub:
     def workflow_file_on_ref(self, *args): return True
     def ensure_branch(self, *args, **kwargs): return "sha"
     def read_branch_file(self, branch, path): return self.files.get(path)
+    def branch_path_exists(self, branch, path):
+        return any(name.startswith(path + "/") for name in self.files)
     def write_branch_file(self, branch, path, data, message): self.files[path] = data
     def set_timeout(self, timeout): pass
     def reset_timeout(self): pass
@@ -63,6 +65,130 @@ class TalkRecoveryTest(unittest.TestCase):
         self.queue._run(self.id)
         self.assertEqual(self.store.get_talk(self.id)["status"], "transcribing")
         self.assertEqual(len(self.client.dispatches), 1)
+
+    def test_legacy_layout_changes_only_before_any_remote_write(self):
+        original = b"\x1a\x45\xdf\xa3" + b"webm" * (1024 * 1024)
+        blob = encrypt_talk_blob(original, "student", "password")
+        for remote_has_first_chunk, expected in ((False, 1024 * 1024), (True, 4 * 1024 * 1024)):
+            with self.subTest(remote_has_first_chunk=remote_has_first_chunk):
+                item = self.store.create_audio_talk("旧录音", "webm", len(original), "")
+                talk_id = item["id"]
+                directory = f"talk_audio/{talk_id}"
+                total = self.queue.stage_blob(talk_id, blob, "webm", "旧录音")
+                self.store.note_chunk_uploaded(talk_id, 0, total)
+                if remote_has_first_chunk:
+                    self.client.files[f"{directory}/0001.part.enc"] = blob[:expected]
+                self.queue._run(talk_id)
+                saved = self.store.get_talk(talk_id)
+                self.assertEqual(saved["status"], "transcribing")
+                self.assertEqual(saved["upload_chunk_bytes"], 0 if remote_has_first_chunk else expected)
+                manifest = json.loads(self.client.files[f"{directory}/manifest.json"])
+                pipeline.validate_manifest(manifest, talk_id)
+                chunks = [self.client.files[f"{directory}/{name}"] for name in manifest["chunks"]]
+                self.assertEqual(len(chunks[0]), expected)
+                self.assertEqual(hashlib.sha256(b"".join(chunks)).hexdigest(), manifest["sha256"])
+                self.assertEqual(decrypt_talk_blob(b"".join(chunks), "student", "password"), original)
+                self.assertEqual(self.queue.staged_blob(talk_id), blob)
+
+    def test_git_object_upload_reuses_existing_blob_and_retries_ref_race(self):
+        from local_web.talk_git import push_recording_parts
+        client = TalkUploadGitHubClient("owner", "repo", "fixture")
+        parts = [b"aaaa", b"bbbb"]
+        shas = [hashlib.sha1(b"blob 4\0" + part).hexdigest() for part in parts]
+        published = []
+        def request(path, method):
+            if not path.endswith(shas[0]):
+                raise GitHubAPIError(404, "missing")
+        def api(path, method="GET", payload=None):
+            if path.endswith("/blobs"):
+                self.assertEqual(base64.b64decode(payload["content"]), parts[1])
+                return {"sha": shas[1]}
+            if method == "GET":
+                return {"tree": {"sha": "base"}}
+            if path.endswith("/trees"):
+                for entry in payload["tree"]:
+                    index = int(entry["path"].split("/")[-1][:4])
+                    self.assertEqual(entry["sha"], shas[index - 1])
+            if method == "PATCH":
+                self.assertFalse(payload["force"])
+                published.append(payload["sha"])
+                if len(published) == 1:
+                    raise GitHubAPIError(422, "not fast forward")
+            return {"sha": "new"}
+        confirmed = []
+        with patch.object(client, "_request", side_effect=request), patch.object(client, "_json", side_effect=api), \
+                patch.object(client, "get_branch_sha", side_effect=["first", "other", "other", "merged"]), \
+                patch.object(self.queue._stopping, "wait", return_value=False):
+            push_recording_parts(client, "t1", b"".join(parts), 4, [1, 2], self.queue._retry,
+                                 lambda: None, confirmed.append)
+        self.assertCountEqual(confirmed, [1, 2])
+        self.assertEqual(len(published), 3)
+
+    def test_rejected_blob_does_not_hide_or_publish_unverified_bytes(self):
+        from local_web.talk_git import push_recording_parts
+        client = TalkUploadGitHubClient("owner", "repo", "fixture")
+        good_sha = hashlib.sha1(b"blob 1\0a").hexdigest()
+        confirmed, trees = [], []
+        def head(path, method):
+            if not path.endswith(good_sha):
+                raise GitHubAPIError(404, "missing")
+        def api(path, method="GET", payload=None):
+            if path.endswith("/blobs"):
+                return {"sha": "wrong"}
+            if method == "GET":
+                return {"tree": {"sha": "base"}}
+            if path.endswith("/trees"):
+                trees.append(payload["tree"])
+            return {"sha": "new"}
+        with patch.object(client, "_request", side_effect=head), patch.object(client, "_json", side_effect=api), \
+                patch.object(client, "get_branch_sha", return_value="parent"):
+            with self.assertRaisesRegex(GitHubAPIError, "校验值"):
+                push_recording_parts(client, "t1", b"ab", 1, [1, 2], lambda op: op(),
+                                     lambda: None, confirmed.append)
+        self.assertEqual(confirmed, [1])
+        self.assertEqual([row["sha"] for row in trees[0]], [good_sha])
+
+    def test_partial_git_push_resumes_remaining_parts_via_contents_api(self):
+        blob = b"z" * (8 * 1024 * 1024)
+        total = self.queue.stage_blob(self.id, blob, "mp3", "讲座")
+        def partial(talk_id, data, size, pending, retry, check, confirm):
+            self.client.files[f"talk_audio/{talk_id}/0001.part.enc"] = data[:size]
+            confirm(1)
+            raise GitHubAPIError(405, "Git database unavailable")
+        self.client.push_recording_parts = partial
+        self.client.write_branch_file = Mock(wraps=self.client.write_branch_file)
+        self.queue._run(self.id)
+        paths = [call.args[1] for call in self.client.write_branch_file.call_args_list]
+        self.assertNotIn(f"talk_audio/{self.id}/0001.part.enc", paths)
+        self.assertEqual(self.store.upload_progress(self.id), {"done": total, "total": total})
+        self.assertEqual(len(self.client.dispatches), 1)
+
+    def test_adaptive_layout_respects_existing_workflow_limits(self):
+        for size, expected in ((147_295_200, 1_310_720), (500 * 1024 * 1024 + 23, 4_194_304)):
+            chunk_bytes = talk_upload_chunk_bytes(size)
+            self.assertEqual(chunk_bytes, expected)
+            self.assertLessEqual((size + chunk_bytes - 1) // chunk_bytes, 128)
+
+    def test_recording_writes_get_full_timeout_on_each_retry(self):
+        from curl_cffi import CurlOpt
+        from curl_cffi.requests.exceptions import Timeout
+        client = TalkUploadGitHubClient("owner", "repo", "fixture")
+        client.set_timeout(226)
+        ok = types.SimpleNamespace(status_code=200, content=b"ok")
+        with patch("curl_cffi.requests.Session") as session, \
+                patch.object(self.queue._stopping, "wait", return_value=False):
+            send = session.return_value.__enter__.return_value.request
+            send.side_effect = [ok, Timeout("Operation timed out"), ok, ok]
+            self.assertEqual(client._request("/metadata"), b"ok")
+            self.assertEqual(self.queue._retry(
+                lambda: client._request("/part", method="PUT", payload={"content": "YQ=="})
+            ), b"ok")
+            client.reset_timeout()
+            self.assertEqual(client._request("/manifest", method="PUT", payload={}), b"ok")
+            self.assertEqual(
+                [call.kwargs["curl_options"][CurlOpt.TIMEOUT_MS] for call in session.call_args_list],
+                [30_000, 226_000, 226_000, 30_000],
+            )
 
     def test_disconnects_during_setup_and_manifest_read_resume(self):
         self.queue.stage_blob(self.id, b"audio", "mp3", "讲座")

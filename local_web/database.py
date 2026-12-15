@@ -65,7 +65,8 @@ def auto_lecture_title(
             clean = _strip_markdown(candidate)
             if clean:
                 if len(clean) > max_length:
-                    clean = clean[: max_length - 1].rstrip() + "…"
+                    from src.ai.title import balanced_title
+                    clean = balanced_title(clean, max_length - 1).rstrip() + "…"
                 return clean
     return fallback
 

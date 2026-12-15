@@ -4369,8 +4369,12 @@ function talkDisplayName(talk) {
 
 function talkErrorText(talk) {
   const error = talk.error || "";
-  if (talk.source === "upload" && /^GitHub API 0:.*(?:UNEXPECTED_EOF|IncompleteRead|timed out|Connection reset|Remote end closed)/i.test(error)) {
-    return "与 GitHub 的连接已中断，网络恢复后可重试";
+  if (talk.source === "upload" && /^GitHub API 0:/i.test(error)) {
+    if (talk.error_stage === "dispatch") return "启动转写时与 GitHub 的连接中断，录音已上传。";
+    if (/could not resolve|couldn't resolve/i.test(error)) return "无法解析 GitHub 或代理服务器的地址。";
+    if (/failed to connect|connection timed out|couldn't connect/i.test(error)) return "连接 GitHub 或代理服务器超时。";
+    if (/operation timed out|write operation timed out/i.test(error)) return "等待 GitHub 确认上传时超时。";
+    return "与 GitHub 的连接中断。";
   }
   if (talk.error_stage === "upload" && /^GitHub API 400: Bad Request$/i.test(error)) {
     return "上传请求收到 HTTP 400，未取得 GitHub 确认，可稍后重试";
@@ -4379,6 +4383,7 @@ function talkErrorText(talk) {
 }
 
 function talkStateLabel(talk) {
+  if (talk?.upload_phase === "pausing") return "正在暂停";
   if (talk?.status === "paused") return "已暂停";
   if (talk?.queue_state === "queued") return `排队中 · ${talk.queue_position}`;
   if (talk?.error_stage === "approval") return "等待 GitHub 批准";
@@ -4471,9 +4476,9 @@ function renderTalkList() {
     }
     if (talk.source === "upload" && talk.status === "uploading") {
       const done = String(talk.uploaded_chunks || "").split(",").filter(Boolean).length;
-      parts.push(talk.queue_state === "queued" ? "已安全暂存，等待后台处理" : uploadProgressText({done, total:talk.upload_total_chunks}));
+      parts.push(talkUploadPhaseText(talk), uploadProgressText({done, total:talk.upload_total_chunks}));
     }
-    if (talk.status === "failed" && talk.error_stage === "upload" && talk.upload_total_chunks) {
+    if ((talk.status === "paused" || (talk.status === "failed" && talk.error_stage === "upload")) && talk.upload_total_chunks) {
       const done = String(talk.uploaded_chunks || "").split(",").filter(Boolean).length;
       parts.push(`已确认 ${done}/${talk.upload_total_chunks} 片`);
     }
@@ -4520,6 +4525,7 @@ function renderTalkList() {
       const control = document.createElement("button");
       control.type = "button";
       control.textContent = talk.status === "uploading" ? "暂停" : talk.status === "paused" ? "继续" : "重试";
+      control.disabled = talk.upload_phase === "pausing";
       control.onclick = async () => {
         control.disabled = true;
         try {
@@ -4530,7 +4536,8 @@ function renderTalkList() {
       };
       actions.append(control);
     }
-    remove.disabled = ["uploading", "dispatching", "transcribing", "summarizing"].includes(talk.status);
+    remove.disabled = talk.upload_phase === "pausing"
+      || ["uploading", "dispatching", "transcribing", "summarizing"].includes(talk.status);
     actions.append(remove);
     card.append(open, actions);
     list.append(card);
@@ -4549,7 +4556,8 @@ async function openTalk(talkId, options = {}) {
 function scheduleTalkRefresh(talkId) {
   clearTimeout(talkDetailTimer);
   const busy = currentTalk
-    && (["summarizing", "transcribing", "uploading", "dispatching"].includes(currentTalk.status));
+    && (["summarizing", "transcribing", "uploading", "dispatching"].includes(currentTalk.status)
+      || currentTalk.upload_phase === "pausing");
   if (!busy) return;
   talkDetailTimer = setTimeout(async () => {
     if (activeView !== "talkDetail" || !currentTalk || String(currentTalk.id) !== String(talkId)) return;
@@ -4636,19 +4644,20 @@ function renderTalkDetail() {
   } else {
     const versions = talkVersions();
     if (currentTalk.status === "uploading") {
-      // 分片上传在后台跑：先给占位，进度由异步回调填入（render 是同步的）。
       controls.classList.add("hidden");
-      root.innerHTML = `<div class="summary"><p>录音正在后台分片上传（约 4MB/片）…此页每 4 秒刷新一次，上传完成后会自动触发云端转写。</p><div class="talk-upload-progress"><div class="talk-upload-progress-bar"><div id="talk-detail-upload-fill" style="width:0%"></div></div><p class="meta" id="talk-detail-upload-text">正在读取进度…</p></div></div>`;
-      fetchTalkUploadProgress(currentTalk.id).then((progress) => {
-        if (!currentTalk || currentTalk.status !== "uploading") return;
-        const fill = $("#talk-detail-upload-fill");
-        const text = $("#talk-detail-upload-text");
-        if (fill) fill.style.width = `${uploadPercent(progress)}%`;
-        if (text) text.textContent = uploadProgressText(progress);
-      }).catch(() => {});
+      const done = String(currentTalk.uploaded_chunks || "").split(",").filter(Boolean).length;
+      const progress = {done, total: currentTalk.upload_total_chunks};
+      root.innerHTML = `<div class="summary"><p>${escapeHtml(talkUploadPhaseText(currentTalk))}</p><div class="talk-upload-progress"><div class="talk-upload-progress-bar"><div style="width:${uploadPercent(progress)}%"></div></div><p class="meta">${uploadProgressText(progress)}</p></div></div>`;
     } else if (["failed", "paused"].includes(currentTalk.status) && currentTalk.source === "upload") {
       controls.classList.add("hidden");
-      root.innerHTML = `<div class="summary"><p>${escapeHtml(currentTalk.status === "paused" ? "录音已暂停" : talkErrorText(currentTalk) || "处理失败，请重试")}</p><p>录音与已完成的转写会被复用，无需重新选择文件。</p><p><button id="talk-detail-retry-upload" class="primary" type="button">继续处理</button></p></div>`;
+      const pausing = currentTalk.upload_phase === "pausing";
+      const status = pausing ? "正在等待当前请求结束" : currentTalk.status === "paused" ? "录音已暂停" : talkErrorText(currentTalk) || "处理失败，请重试";
+      const count = String(currentTalk.uploaded_chunks || "").split(",").filter(Boolean).length;
+      const total = Number(currentTalk.upload_total_chunks || 0);
+      const resume = total && (currentTalk.error_stage === "upload" || currentTalk.status === "paused")
+        ? `GitHub 已确认 ${count}/${total} 片。继续处理时会复用已上传的分片。`
+        : "录音与已完成的转写会被复用，无需重新选择文件。";
+      root.innerHTML = `<div class="summary"><p>${escapeHtml(status)}</p><p>${escapeHtml(resume)}</p><p><button id="talk-detail-retry-upload" class="primary" type="button" ${pausing ? "disabled" : ""}>继续处理</button></p></div>`;
       $("#talk-detail-retry-upload").onclick = retryCurrentTalkUpload;
     } else if (currentTalk.status === "dispatching") {
       controls.classList.add("hidden");
@@ -4786,8 +4795,19 @@ function uploadProgressText(progress) {
   return total ? `已上传 ${done}/${total} 片（${uploadPercent(progress)}%）` : "准备上传…";
 }
 
-async function fetchTalkUploadProgress(talkId) {
-  return api(`/api/local/talks/${encodeURIComponent(talkId)}/upload-progress`);
+function talkUploadPhaseText(talk) {
+  const index = Number(talk.upload_index || 0);
+  switch (talk.upload_phase) {
+    case "queued": return "录音已暂存，等待后台处理";
+    case "connecting": return "正在连接 GitHub";
+    case "sending": return `正在上传第 ${index} 片`;
+    case "retrying": {
+      const retry = Number(talk.upload_retry || 1);
+      return index ? `第 ${index} 片上传失败，等待第 ${retry} 次重试` : "网络请求失败，等待重试";
+    }
+    case "manifest": return "正在提交录音清单";
+    default: return "录音已暂存，等待上传";
+  }
 }
 
 function enqueueTalkFiles(files, title = "") {

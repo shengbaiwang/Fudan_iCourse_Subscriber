@@ -94,3 +94,10 @@ class BuildTitleMaterialTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_paired_marks_survive_or_close_at_semantic_boundary():
+    assert clean_title('“闭关锁国”概念研究') == '“闭关锁国”概念研究'
+    assert clean_title('七武士》中的秩序') == '《七武士》中的秩序'
+    assert clean_title('漕运史：《折南漕议') == '漕运史：《折南漕议》'
+    assert clean_title('史料学导论与研究方法：下半句很长需要缩短',max_length=13) == '史料学导论与研究方法'

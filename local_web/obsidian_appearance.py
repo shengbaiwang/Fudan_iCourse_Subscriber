@@ -76,6 +76,16 @@ def install(vault: Path, *, enable: bool = True) -> Path | None:
     # Background refresh honors the user's snippet switch and never opts in a vault.
     if not enable and (SNIPPET not in enabled or not target.is_file()):
         return None
+    if enable:
+        for source in (STATIC / "vault").rglob("*"):
+            if source.is_file():
+                dest = config / source.relative_to(STATIC / "vault")
+                if any(part.is_symlink() for part in (dest, *dest.parents)):
+                    raise ValueError("Obsidian 模板目标不能是符号链接")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                content = source.read_text("utf-8")
+                if not dest.exists() or dest.read_text("utf-8") != content:
+                    _atomic_write(dest, content)
     content = render_snippet()
     if target.exists() and target.read_text("utf-8") == content and SNIPPET in enabled:
         return target

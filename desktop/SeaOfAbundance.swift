@@ -94,6 +94,11 @@ final class SeaApplication: NSObject, NSApplicationDelegate, WKNavigationDelegat
             process.currentDirectoryURL = resources
         }
         var env = ProcessInfo.processInfo.environment
+        if env["SEA_SHARED_NOTES_DIR"] == nil, env["ICOURSE_WEB_CONFIG_DIR"] == nil,
+           let path = UserDefaults.standard.persistentDomain(forName: "app.seaofabundance.desktop")?["SharedNotesDirectory"] as? String,
+           path.hasPrefix("/") {
+            env["SEA_SHARED_NOTES_DIR"] = path
+        }
         env["SEA_DESKTOP_TOKEN"] = token
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         env["PYTHONUNBUFFERED"] = "1"

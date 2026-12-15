@@ -1,0 +1,9 @@
+{
+  "id": "markdown-export",
+  "name": "Markdown 导出",
+  "version": "1.0.0",
+  "minAppVersion": "1.14.0",
+  "description": "将当前笔记直接另存为 .md 文件，保留 Markdown 正文与属性。",
+  "author": "Local configuration",
+  "isDesktopOnly": true
+}

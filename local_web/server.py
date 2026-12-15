@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field, SecretStr, StrictBool
 
 from . import __version__
 from .database import DatabaseManager
-from .github_client import GitHubAPIError, GitHubClient
+from .github_client import GitHubAPIError, GitHubClient, TalkUploadGitHubClient
 from .obsidian import ObsidianSyncError, ObsidianSyncService
 from .provider_test import ProviderTestError, test_provider
 from .provider_models import ModelDirectoryError, fetch_provider_models
@@ -284,10 +284,10 @@ def create_app(
     shared_notes = SharedNotes(note_library)
 
     def _upload_client() -> GitHubClient:
-        return client()
+        return client(TalkUploadGitHubClient)
 
     uploads = talk_uploads or TalkUploadQueue(talks, _upload_client)
-    cloud = TalkCloudSync(talks, uploads, _upload_client, lambda: runtime.credentials)
+    cloud = TalkCloudSync(talks, uploads, lambda: client(), lambda: runtime.credentials)
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -502,12 +502,12 @@ def create_app(
             raise HTTPException(status_code=404, detail="尚未连接共享笔记库")
         return await library_call(shared_notes.link, note_id, target)
 
-    def client() -> GitHubClient:
+    def client(client_type: type[GitHubClient] | None = None) -> GitHubClient:
         credentials = runtime.credentials
         if not credentials:
             raise HTTPException(status_code=409, detail="请先配置本地控制台")
         settings = runtime.settings
-        return GitHubClient(settings.owner, settings.repo, credentials.token)
+        return (client_type or GitHubClient)(settings.owner, settings.repo, credentials.token)
 
     def require_db() -> DatabaseManager:
         if not db.db_path.is_file():
@@ -1374,6 +1374,7 @@ def create_app(
             "status": item.get("status"),
             "error": item.get("error") or "",
             "error_stage": item.get("error_stage") or "",
+            **uploads.describe(item["id"]),
             **progress,
         }
 
@@ -1400,7 +1401,7 @@ def create_app(
         progress = await run_in_threadpool(
             talks.upload_progress, item["id"]
         )
-        return {**refreshed, "upload_progress": progress}
+        return {**refreshed, **uploads.describe(item["id"]), "upload_progress": progress}
 
     @app.post("/api/local/talks/{talk_id}/pause-upload")
     async def pause_talk_upload(talk_id: str):

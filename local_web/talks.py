@@ -18,8 +18,8 @@ Design notes:
   dependencies are imported here so ``requirements-web.txt`` stays light.
 - Uploads are **background, chunked and resumable** (see TalkUploadQueue):
   the POST handler only validates + encrypts + stages ciphertext locally
-  and returns in <1 s; a worker pushes ~4 MiB chunks with per-chunk retry
-  (``TALK_CHUNK_ATTEMPTS`` × ``TALK_CHUNK_TIMEOUT``), records confirmed
+  and returns; a worker pushes at most 4 MiB per chunk, retries transient
+  failures with an independent timeout per attempt, records confirmed
   chunks in the DB, and dispatches the workflow only after the manifest
   lands.  This is the long-term fix for home-uplink write timeouts
   (``GitHub API 0``): no request is ever held open across the whole
@@ -62,6 +62,7 @@ from src.ai.summary_prompt import SYSTEM_PROMPT, summary_user_content
 from src.ai.model_policy import request_options, check_response, complete_with_recovery
 from src.ai.title import build_title_material, clean_title, split_generated_title
 
+from .github_client import GitHubAPIError
 from .state import default_config_dir
 from src.data.crypto_box import decrypt, encrypt
 
@@ -80,20 +81,15 @@ TALK_TRANSCRIBE_WORKFLOW = "talk_transcribe.yml"
 # because uploads are resumable per chunk (see ``uploaded_chunks``).
 TALK_AUDIO_CHUNK_BYTES = 4 * 1024 * 1024
 TALK_AUDIO_MANIFEST_VERSION = 1
-# Per-chunk network budget: attempts × timeout.  3 × 120 s tolerates a slow
-# uplink without letting one wedged PUT hang the worker forever.
+# Allow time for GitHub to accept a write, plus the base64 body at 16 KiB/s.
 TALK_CHUNK_TIMEOUT = 120
+TALK_UPLOAD_BYTES_PER_SECOND = 16 * 1024
 TALK_CHUNK_ATTEMPTS = 3
 # Dispatch retry budget: a freshly-pushed workflow file needs a few minutes
 # to become dispatchable, and Actions can 500 under load.  8 attempts over
 # ~4 min, then the talk parks in failed/upload with a one-click resume.
 TALK_DISPATCH_ATTEMPTS = 8
 TALK_DISPATCH_RETRY_SECONDS = 30
-# Whole-upload budget across resume retries (server-side; the browser polls
-# progress meanwhile).  Past this the talk is marked failed/upload and the
-# user retries with one click — already-uploaded chunks are skipped.
-TALK_UPLOAD_DEADLINE_SECONDS = 45 * 60
-
 # Uploaded recordings: 500 MB cap (≈ 8h of 128kbps audio), audio + video
 # containers only.  Video is accepted because phone recordings are usually
 # mp4/m4a — the workflow extracts the audio track with ffmpeg.
@@ -192,6 +188,18 @@ def split_talk_blob(data: bytes, chunk_bytes: int = TALK_AUDIO_CHUNK_BYTES) -> l
     return [data[i:i + step] for i in range(0, len(data), step)] or [b""]
 
 
+def talk_part_timeout(size: int) -> int:
+    encoded_bytes = 4 * ((size + 2) // 3)
+    return TALK_CHUNK_TIMEOUT + encoded_bytes // TALK_UPLOAD_BYTES_PER_SECOND
+
+
+def talk_upload_chunk_bytes(ciphertext_bytes: int) -> int:
+    """Choose a layout accepted by the deployed v1 workflow."""
+    step = 256 * 1024
+    step_count = (ciphertext_bytes + 128 * step - 1) // (128 * step)
+    return max(4, step_count) * step
+
+
 def talk_transcript_remote_path(talk_id: str) -> str:
     """Transcript blob path the workflow writes back."""
     safe_id = "".join(
@@ -235,6 +243,7 @@ CREATE TABLE IF NOT EXISTS talks (
     audio_bytes INTEGER NOT NULL DEFAULT 0,
     remote_audio_path TEXT NOT NULL DEFAULT '',
     upload_total_chunks INTEGER NOT NULL DEFAULT 0,
+    upload_chunk_bytes INTEGER NOT NULL DEFAULT 0,
     uploaded_chunks TEXT NOT NULL DEFAULT '',
     upload_attempts INTEGER NOT NULL DEFAULT 0,
     error_stage TEXT NOT NULL DEFAULT '',
@@ -446,6 +455,7 @@ class TalkStore:
                 ("audio_bytes", "INTEGER NOT NULL DEFAULT 0"),
                 ("remote_audio_path", "TEXT NOT NULL DEFAULT ''"),
                 ("upload_total_chunks", "INTEGER NOT NULL DEFAULT 0"),
+                ("upload_chunk_bytes", "INTEGER NOT NULL DEFAULT 0"),
                 ("uploaded_chunks", "TEXT NOT NULL DEFAULT ''"),
                 ("upload_attempts", "INTEGER NOT NULL DEFAULT 0"),
                 ("error_stage", "TEXT NOT NULL DEFAULT ''"),
@@ -536,12 +546,21 @@ class TalkStore:
             with db:
                 db.execute(
                     """UPDATE talks
-                        SET uploaded_chunks = ?, upload_total_chunks = ?,
-                            status = 'uploading', updated_at = ?
+                        SET uploaded_chunks = ?, upload_total_chunks = ?, updated_at = ?
                         WHERE id = ?""",
                     (",".join(str(i) for i in sorted(done)),
                      total_chunks, now, talk_id),
                 )
+
+    def set_upload_layout(self, talk_id: str, chunk_bytes: int, total: int) -> bool:
+        with self._lock, closing(self._connect()) as db, db:
+            changed = db.execute(
+                """UPDATE talks SET upload_chunk_bytes=?, upload_total_chunks=?
+                   WHERE id=? AND upload_chunk_bytes=0 AND uploaded_chunks=''
+                     AND cloud_request_id='' AND status='uploading'""",
+                (chunk_bytes, total, talk_id),
+            )
+        return changed.rowcount == 1
 
     def upload_progress(self, talk_id: str) -> dict[str, int]:
         """Small progress snapshot for the browser poll loop."""
@@ -829,7 +848,7 @@ class TalkUploadQueue:
     no way forward.  The queue instead:
 
     - stages the ciphertext on local disk (never the plaintext),
-    - pushes ≤4 MiB chunks with per-chunk retry (3 × 120 s) and records
+    - pushes ≤4 MiB chunks with a bounded retry budget and records
       each confirmed chunk in the DB,
     - survives console restarts (staging dir + DB resume the same queue),
     - only dispatches the workflow after the manifest lands, so the runner
@@ -845,6 +864,7 @@ class TalkUploadQueue:
         self._intake_lock = threading.Lock()
         self._queued: list[str] = []
         self._active: set[str] = set()
+        self._phases: dict[str, tuple[str, int, int]] = {}
         self._stopping = threading.Event()
         self._paused: set[str] = set()
         self.directory = store.directory.parent / "talk_uploads"
@@ -862,26 +882,27 @@ class TalkUploadQueue:
             ).is_file():
                 return {**created, **self.describe(talk_id), "upload_progress": self._store.upload_progress(talk_id)}
             try:
-                total = self.stage_blob(talk_id, encrypted, ext, title)
+                chunk_bytes = talk_upload_chunk_bytes(len(encrypted))
+                total = self.stage_blob(talk_id, encrypted, ext, title, chunk_bytes)
             except OSError:
                 self._store.set_status(talk_id, "failed", "本地保存录音失败，请检查磁盘空间并重新上传", "upload")
                 raise
             self._store.note_audio_pushed(talk_id, audio_bytes, talk_audio_remote_path(talk_id, ext))
             self._store.bump_upload_attempts(talk_id)
-            self._store.note_chunk_uploaded(talk_id, 0, total)
+            self._store.set_upload_layout(talk_id, chunk_bytes, total)
             self.submit(talk_id)
             item = self._store.get_talk(talk_id)
             return {**item, **self.describe(talk_id), "upload_progress": self._store.upload_progress(talk_id)}
 
     def stage_blob(self, talk_id: str, encrypted: bytes,
-                   ext: str, title: str) -> int:
+                   ext: str, title: str, chunk_bytes: int = TALK_AUDIO_CHUNK_BYTES) -> int:
         """Persist ciphertext + sidecar; returns the chunk count."""
         directory = self.directory
         directory.mkdir(parents=True, exist_ok=True)
         temporary = directory / f"{talk_id}.enc.tmp"
         temporary.write_bytes(encrypted)
         temporary.replace(directory / f"{talk_id}.enc")
-        total = max(1, len(split_talk_blob(encrypted)))
+        total = max(1, (len(encrypted) + chunk_bytes - 1) // chunk_bytes)
         (directory / f"{talk_id}.json").write_text(
             json.dumps({"ext": ext, "title": title, "total": total,
                         "bytes": len(encrypted)}, ensure_ascii=False),
@@ -914,11 +935,14 @@ class TalkUploadQueue:
             return []
 
     # ── scheduling ──────────────────────────────────────────────────
-    def submit(self, talk_id: str) -> bool:
+    def submit(self, talk_id: str, *, pending_only: bool = False) -> bool:
         """Queue a talk for background upload.  False if already queued."""
         with self._lock:
             if talk_id in self._queued or talk_id in self._active:
                 self._pump_locked()
+                return False
+            item = self._store.get_talk(talk_id)
+            if not item or (pending_only and item["status"] not in {"uploading", "dispatching"}):
                 return False
             self._paused.discard(talk_id)
             self._queued.append(talk_id)
@@ -932,8 +956,18 @@ class TalkUploadQueue:
     def describe(self, talk_id: str) -> dict:
         with self._lock:
             if talk_id in self._queued:
-                return {"queue_state": "queued", "queue_position": self._queued.index(talk_id) + 1}
-            return {"queue_state": "active" if talk_id in self._active else "", "queue_position": 0}
+                return {"queue_state": "queued", "queue_position": self._queued.index(talk_id) + 1,
+                        "upload_phase": "queued"}
+            active = talk_id in self._active
+            phase, index, attempt = self._phases.get(talk_id, ("connecting" if active else "", 0, 0))
+            if active and talk_id in self._paused:
+                phase = "pausing"
+            return {"queue_state": "active" if active else "", "queue_position": 0,
+                    "upload_phase": phase, "upload_index": index, "upload_retry": attempt}
+
+    def _set_phase(self, talk_id: str, phase: str, index: int = 0, retry: int = 0) -> None:
+        with self._lock:
+            self._phases[talk_id] = (phase, index, retry)
 
     def pause(self, talk_id: str) -> bool:
         with self._lock:
@@ -979,7 +1013,7 @@ class TalkUploadQueue:
         resumed = 0
         for row in sorted(self._store.list_talks(), key=lambda row: row["created_at"]):
             if row["source"] == "upload" and row["status"] in {"uploading", "dispatching"}:
-                resumed += int(self.submit(row["id"]))
+                resumed += int(self.submit(row["id"], pending_only=True))
         return resumed
 
     def close(self) -> None:
@@ -993,24 +1027,92 @@ class TalkUploadQueue:
             )
         return branch
 
-    def _retry(self, operation, attempts: int = TALK_CHUNK_ATTEMPTS, delay: float | None = None, *, talk_id: str = ""):
-        from .github_client import GitHubAPIError
+    def _retry(self, operation, attempts: int = TALK_CHUNK_ATTEMPTS, delay: float | None = None, *,
+               talk_id: str = "", phase: str = "", index: int = 0):
         for attempt in range(attempts):
             if talk_id:
                 self._check_running(talk_id)
             if self._stopping.is_set():
                 raise InterruptedError("服务正在退出，重启后继续")
+            if phase:
+                self._set_phase(talk_id, phase, index, attempt)
             try:
                 return operation()
             except GitHubAPIError as exc:
-                if exc.status not in {0, 408, 409, 429, 500, 502, 503, 504} or attempt == attempts - 1:
+                if not exc.retryable or attempt == attempts - 1:
                     raise
                 wait_seconds = delay if delay is not None else min(30, 4 * 2**attempt)
-                if self._stopping.wait(wait_seconds):
-                    raise InterruptedError("服务正在退出，重启后继续")
+                if phase:
+                    self._set_phase(talk_id, "retrying", index, attempt + 1)
+                remaining = max(wait_seconds, exc.retry_after)
+                while remaining > 0:
+                    if talk_id:
+                        self._check_running(talk_id)
+                    interval = min(remaining, 30)
+                    if self._stopping.wait(interval):
+                        raise InterruptedError("服务正在退出，重启后继续")
+                    remaining -= interval
+
+    def _chunk_layout(self, client, item: dict, size: int) -> tuple[int, int]:
+        stored = item["upload_chunk_bytes"]
+        chunk_bytes = stored or TALK_AUDIO_CHUNK_BYTES
+        talk_id = item["id"]
+        if not stored and item["upload_total_chunks"] and not item["uploaded_chunks"] and not item["cloud_request_id"]:
+            smaller = talk_upload_chunk_bytes(size)
+            if smaller < chunk_bytes:
+                directory = talk_audio_remote_path(talk_id, item["audio_ext"])
+                exists = self._retry(lambda: client.branch_path_exists(TALK_AUDIO_BRANCH, directory),
+                                     talk_id=talk_id, phase="connecting")
+                total = max(1, (size + smaller - 1) // smaller)
+                with self._lock:
+                    self._check_running(talk_id)
+                    if not exists and self._store.set_upload_layout(talk_id, smaller, total):
+                        return smaller, total
+        return chunk_bytes, max(1, (size + chunk_bytes - 1) // chunk_bytes)
+
+    def _upload_parts(self, client, talk_id: str, blob: bytes, chunk_bytes: int, total: int) -> None:
+        done = self._store.parse_uploaded_chunks(talk_id)
+        pending = [index for index in range(1, total + 1) if index not in done]
+
+        def confirm(index):
+            self._store.note_chunk_uploaded(talk_id, index, total)
+            done.add(index)
+            self._set_phase(talk_id, "sending", min(index + 1, total))
+
+        if pending and hasattr(client, "push_recording_parts"):
+            self._set_phase(talk_id, "sending", pending[0])
+            client.set_timeout(talk_part_timeout(chunk_bytes))
+            try:
+                client.push_recording_parts(
+                    talk_id, blob, chunk_bytes, pending,
+                    lambda op: self._retry(op, talk_id=talk_id),
+                    lambda: self._check_running(talk_id), confirm,
+                )
+            except GitHubAPIError as exc:
+                if exc.status not in {403, 404, 405, 501}:
+                    raise
+                # Older or restricted repositories can still use Contents.
+            finally:
+                client.reset_timeout()
+        for index in pending:
+            if index in done:
+                continue
+            self._check_running(talk_id)
+            if self._store.get_talk(talk_id) is None:
+                raise InterruptedError("录音任务已删除")
+            piece = blob[(index - 1) * chunk_bytes:index * chunk_bytes]
+            client.set_timeout(talk_part_timeout(len(piece)))
+            try:
+                self._retry(lambda: client.write_branch_file(
+                    TALK_AUDIO_BRANCH, talk_audio_chunk_path(talk_id, index), piece,
+                    message=f"talk audio {talk_id} part {index}/{total}"), talk_id=talk_id,
+                    phase="sending", index=index)
+            finally:
+                client.reset_timeout()
+            confirm(index)
+            self._check_running(talk_id)
 
     def _run(self, talk_id: str) -> None:
-        import time
         stage = "upload"
         try:
             self._check_running(talk_id)
@@ -1019,38 +1121,19 @@ class TalkUploadQueue:
                 return
             client = self._make_client()
             try:
-                branch = self._retry(lambda: self.preflight(client), talk_id=talk_id)
+                branch = self._retry(lambda: self.preflight(client), talk_id=talk_id, phase="connecting")
             except TalkTranscribeError:
                 stage = "dispatch"
                 raise
             self._retry(lambda: client.ensure_branch(TALK_AUDIO_BRANCH, default_branch=branch),
-                        talk_id=talk_id)
+                        talk_id=talk_id, phase="connecting")
             blob = self.staged_blob(talk_id)
             if blob is not None:
-                total = max(1, (len(blob) + TALK_AUDIO_CHUNK_BYTES - 1) // TALK_AUDIO_CHUNK_BYTES)
-                done = self._store.parse_uploaded_chunks(talk_id)
-                deadline = time.monotonic() + TALK_UPLOAD_DEADLINE_SECONDS
-                for index in range(1, total + 1):
-                    self._check_running(talk_id)
-                    if self._store.get_talk(talk_id) is None:
-                        return
-                    if index in done:
-                        continue
-                    if time.monotonic() > deadline:
-                        raise TimeoutError("上传超时，已完成分片已保留，可继续上传")
-                    piece = blob[(index - 1) * TALK_AUDIO_CHUNK_BYTES:index * TALK_AUDIO_CHUNK_BYTES]
-                    client.set_timeout(TALK_CHUNK_TIMEOUT)
-                    try:
-                        self._retry(lambda: client.write_branch_file(
-                            TALK_AUDIO_BRANCH, talk_audio_chunk_path(talk_id, index), piece,
-                            message=f"talk audio {talk_id} part {index}/{total}"), TALK_CHUNK_ATTEMPTS, talk_id=talk_id)
-                    finally:
-                        client.reset_timeout()
-                    self._store.note_chunk_uploaded(talk_id, index, total)
-                    self._check_running(talk_id)
+                chunk_bytes, total = self._chunk_layout(client, item, len(blob))
+                self._upload_parts(client, talk_id, blob, chunk_bytes, total)
             manifest_path = talk_audio_manifest_path(talk_id)
             previous = self._retry(lambda: client.read_branch_file(
-                TALK_AUDIO_BRANCH, manifest_path), talk_id=talk_id)
+                TALK_AUDIO_BRANCH, manifest_path), talk_id=talk_id, phase="manifest")
             if blob is not None:
                 manifest = build_talk_audio_manifest(
                     talk_id, item["audio_ext"], total, len(blob), title=item["custom_title"])
@@ -1064,7 +1147,7 @@ class TalkUploadQueue:
                 self._retry(lambda: client.write_branch_file(
                     TALK_AUDIO_BRANCH, manifest_path,
                     json.dumps(manifest, ensure_ascii=False).encode(),
-                    message=f"talk audio {talk_id} manifest"), TALK_CHUNK_ATTEMPTS, talk_id=talk_id)
+                    message=f"talk audio {talk_id} manifest"), talk_id=talk_id, phase="manifest")
                 self._store.note_audio_pushed(talk_id, len(blob), talk_audio_remote_path(talk_id, item["audio_ext"]))
             elif previous is None:
                 raise TalkTranscribeError("本地暂存与云端录音均不存在，请重新选择录音上传")
@@ -1090,6 +1173,7 @@ class TalkUploadQueue:
                 if talk_id in self._paused:
                     self._store.set_status(talk_id, "paused")
                 self._active.discard(talk_id)
+                self._phases.pop(talk_id, None)
                 self._pump_locked()
 
 

@@ -25,20 +25,24 @@ from local_web.talks import TalkStore
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path)
-    parser.add_argument('--apply', action='store_true')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--apply', action='store_true')
+    mode.add_argument('--sync', action='store_true', help='对已连接的库执行完整对账和增量问题索引')
+    mode.add_argument('--acceptance', action='store_true', help='连续同步两次并校验来源、目录、链接、统计和哈希')
     args = parser.parse_args()
     root = args.directory.expanduser().absolute()
     if not root.is_dir() or root.is_symlink():
         raise SystemExit('目标必须是已经存在的本地目录')
+    if (args.sync or args.acceptance) and not (root / '.sea/state.json').is_file():
+        raise SystemExit('请先连接该笔记库')
     profile = default_config_dir()
     source = profile / 'library/notebook.sqlite3'
     backup = None
     if args.apply and source.is_file():
-        backup = root / '.sea/backups' / (datetime.now().strftime('%Y%m%d-%H%M%S') + '-notebook.sqlite3')
-        for parent in (root / '.sea', root / '.sea/backups'):
-            if parent.is_symlink():
-                raise SystemExit('备份目录不能是符号链接')
-            parent.mkdir(exist_ok=True)
+        backup = profile / 'backups' / (datetime.now().strftime('%Y%m%d-%H%M%S-%f') + '-notebook.sqlite3')
+        if backup.parent.is_symlink():
+            raise SystemExit('备份目录不能是符号链接')
+        backup.parent.mkdir(exist_ok=True, mode=0o700)
         with sqlite3.connect(f'file:{source}?mode=ro', uri=True) as original, sqlite3.connect(backup) as destination:
             original.backup(destination)
         backup.chmod(0o600)
@@ -54,11 +58,17 @@ def main():
         shared = SharedNotes(library, root)
         rows = shared.rows()
         result = {'directory': str(root), 'notes': len(rows), 'sources': dict(Counter(row['kind'] for row in rows.values())),
-                  'existing_markdown': len(list(root.glob('**/*.md'))), 'applied': args.apply}
-        if args.apply:
+                  'existing_markdown': len(shared.scan()[1]), 'applied': args.apply or args.sync or args.acceptance}
+        if args.acceptance:
+            from verify_shared_catalog import acceptance
+            with shared.exclusive():
+                result['acceptance'] = acceptance(shared)
+        elif args.apply or args.sync:
             shared.call(lambda: None)
             result.update(status=shared.status(), published=len(library.shared_paths), backup=str(backup or ''))
         print(json.dumps(result, ensure_ascii=False, indent=2))
+        if shared.conflicts:
+            raise SystemExit(1)
     finally:
         database.close()
 

@@ -13,6 +13,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.data.departments import normalize_catalog_departments
+from src.runtime.check_round import CHECK_META
 from src.runtime.auto_check import FINISHED_TERMS_META, PAUSE_VARIABLE, PAUSE_SCANS_META, parse_auto_check_pauses
 from src.data.schema import (
     LECTURES_MIGRATION_COLUMNS,
@@ -96,6 +97,15 @@ def merge(local_path: str, remote_path: str):
     try:
         with conn:
             has_meta = conn.execute("SELECT 1 FROM local.sqlite_master WHERE type='table' AND name='meta'").fetchone()
+            # Only the final publish of the owning serialized check may
+            # transfer its queue. A manual job may hold a stale snapshot.
+            if has_meta and os.environ.get("PUBLISH_CHECK_ROUND"):
+                row = conn.execute("SELECT value FROM local.meta WHERE key=?", (CHECK_META,)).fetchone()
+                if row:
+                    state = json.loads(row[0])
+                    if (state["run_id"] == os.environ["GITHUB_RUN_ID"]
+                            and str(state["round"]) == os.environ["PUBLISH_CHECK_ROUND"]):
+                        conn.execute("INSERT OR REPLACE INTO main.meta VALUES (?, ?)", (CHECK_META, row[0]))
             # Keep final term discoveries through progress checkpoints and
             # concurrent manual runs. Live note completeness still decides.
             if has_meta:

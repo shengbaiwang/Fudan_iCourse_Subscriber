@@ -56,6 +56,8 @@ class NoteLibrary:
         # Resolve old per-lecture placements only when source data is available.
         # Unresolved references stay intact until a later source sync.
         with self.notebook.connect() as db:
+            if db.execute("SELECT 1 FROM note_organization_state WHERE key='shared-vault'").fetchone():
+                return
             legacy = db.execute("SELECT 1 FROM note_locations WHERE reference LIKE 'course:%' LIMIT 1").fetchone()
         if not legacy or not self.database.db_path.is_file():
             return
@@ -290,6 +292,10 @@ class NoteLibrary:
                 keys |= children
             locations = [dict(row) for row in db.execute("SELECT * FROM note_locations") if row['folder_id'] in keys]
             candidates = [dict(row) for row in db.execute("SELECT c.*,l.revision AS location_revision FROM note_folder_candidates c JOIN note_locations l ON l.reference=c.reference") if row['folder_id'] in keys]
+            if self.shared and len(self.shared_paths) >= 20:
+                affected = sum(row['reference'] in self.shared_paths for row in locations)
+                if affected > len(self.shared_paths) * .05:
+                    raise ValueError('删除文件夹将使超过 5% 的笔记移至根目录')
             for row in locations:
                 db.execute("UPDATE note_locations SET folder_id='',revision=revision+1 WHERE reference=?", (row['reference'],))
             db.executemany("DELETE FROM note_folder_candidates WHERE folder_id=?", [(value,) for value in keys])
@@ -315,6 +321,10 @@ class NoteLibrary:
             for row in ordered:
                 if row['id'] in keys:
                     db.execute("INSERT INTO note_folders VALUES (?,?,?)", (row['id'], row['name'], row['parent_id']))
+            if self.shared and len(self.shared_paths) >= 20:
+                affected = sum(row['reference'] in self.shared_paths for row in locations)
+                if affected > len(self.shared_paths) * .05:
+                    raise ValueError('删除文件夹将使超过 5% 的笔记移至根目录')
             for row in locations:
                 db.execute("UPDATE note_locations SET folder_id=?,revision=revision+1 WHERE reference=?", (row['folder_id'], row['reference']))
             for row in candidates:

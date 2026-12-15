@@ -69,7 +69,10 @@ if __name__ == "__main__":
                 raise TalkLLMError("合成的暂时失败")
             return "# 测试笔记\n\n以相同材料生成的正文。"
         def once(provider, model, call, **kwargs): return call({}), {}
-        with patch("local_web.server.GitHubClient", return_value=cloud), patch("local_web.talks.chat_complete", side_effect=chat), patch("local_web.talks.complete_with_recovery", side_effect=once):
+        with patch("local_web.server.GitHubClient", return_value=cloud), \
+                patch("local_web.server.TalkUploadGitHubClient", return_value=cloud), \
+                patch("local_web.talks.chat_complete", side_effect=chat), \
+                patch("local_web.talks.complete_with_recovery", side_effect=once):
             app = create_app(state=state, database=manager, talk_store=TalkStore(root / "library"))
             state.credentials = RuntimeCredentials("synthetic-token", "student", "password")
             with socket.socket() as listener:

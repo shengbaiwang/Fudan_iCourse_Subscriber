@@ -13,6 +13,7 @@ Anything more interesting belongs in one of ``src/*`` modules.
 """
 
 import json
+import os
 import time
 import traceback
 
@@ -25,7 +26,8 @@ from src.api.icourse import ICourseClient
 from src.pipeline.lecture_runner import LectureRunner
 from src.runtime.reporter import Reporter
 from src.runtime.scheduler import Scheduler
-from src.runtime.run_order import ordered_lectures
+from src.runtime.check_round import CheckRound, due_date
+from src.runtime.run_order import ordered_lectures, rotate_courses
 from src.runtime.progress import emit, note_saved
 from src.runtime.lecture_process import drive_lectures as drive_supervised_lectures
 from src.ai.summarizer import Summarizer
@@ -78,7 +80,7 @@ def _enumerate_lectures(client: ICourseClient, db: Database,
     today = course_today()
     statuses = db.auto_check_status(today=today) if automatic else {}
     finished_terms = parse_auto_check_pauses(db.read_meta(FINISHED_TERMS_META))
-    for course_id in config.COURSE_IDS:
+    for course_id in dict.fromkeys(config.COURSE_IDS):
         try:
             if statuses.get(course_id, {}).get("auto_check_stopped"):
                 title = (db.get_course(course_id) or {}).get("title") or course_id
@@ -167,7 +169,9 @@ def _enumerate_lectures(client: ICourseClient, db: Database,
             emit("course_failed", course_id=course_id)
             reporter.course_enumeration_error(course_id)
             traceback.print_exc()
-    return out
+    if os.environ.get("ICOURSE_CHECK_ROUND"):
+        out = [item for item in out if due_date(item[2], today)]
+    return rotate_courses(out)
 
 
 def _drive_lectures(client: ICourseClient, db: Database,
@@ -284,6 +288,22 @@ def run():
         # Fall through — crawl-only mode is valid.
 
     db = Database()
+    batch = CheckRound(db, reporter) if os.environ.get("ICOURSE_CHECK_ROUND") else None
+    if batch and batch.limit_reached():
+        reporter.info("今日订阅检查已达轮次上限，明日继续。")
+        reporter.run_footer()
+        return
+    if batch and batch.number > 1:
+        queue = batch.resume_queue(config.COURSE_IDS)
+        if queue:
+            client = ICourseClient(login_with_retry())
+            result = drive_supervised_lectures(client, db, reporter, queue, _check_session,
+                                               deadline=batch.deadline)
+            batch.finish(queue, *result)
+        else:
+            reporter.info("没有需要续跑的课次。")
+        reporter.run_footer()
+        return
     corrected = db.sync_dates_from_sub()
     if corrected:
         print(f"  [Date] Synced {corrected} lecture date(s) from sub_title", flush=True)
@@ -325,7 +345,12 @@ def run():
         reporter.info("没有待处理课次，本次检查完成。")
         reporter.run_footer()
         return
-    drive_supervised_lectures(client, db, reporter, all_lectures, _check_session)
+    if batch:
+        result = drive_supervised_lectures(client, db, reporter, all_lectures, _check_session,
+                                           deadline=batch.deadline)
+        batch.finish(all_lectures, *result)
+    else:
+        drive_supervised_lectures(client, db, reporter, all_lectures, _check_session)
 
     reporter.run_footer()
 

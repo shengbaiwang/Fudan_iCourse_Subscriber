@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import tempfile
+import json
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -22,7 +23,6 @@ from local_web.talks import (
     TALK_DISPATCH_ATTEMPTS,
     TALK_DISPATCH_RETRY_SECONDS,
     TALK_TRANSCRIBE_WORKFLOW,
-    TALK_UPLOAD_DEADLINE_SECONDS,
     TalkBusyError,
     TalkJobs,
     TalkStore,
@@ -137,7 +137,6 @@ class TalkAudioValidationTest(unittest.TestCase):
         self.assertEqual(TALK_AUDIO_CHUNK_BYTES, 4 * 1024 * 1024)
         self.assertEqual(TALK_CHUNK_TIMEOUT, 120)
         self.assertEqual(TALK_CHUNK_ATTEMPTS, 3)
-        self.assertGreaterEqual(TALK_UPLOAD_DEADLINE_SECONDS, 30 * 60)
         self.assertGreaterEqual(TALK_DISPATCH_ATTEMPTS, 5)
         self.assertGreaterEqual(TALK_DISPATCH_RETRY_SECONDS, 10)
         data = b"x" * (2 * TALK_AUDIO_CHUNK_BYTES + 7)
@@ -445,8 +444,9 @@ class TalkGitHubClientTest(unittest.TestCase):
                             + '"}'
                         ).encode()
                     if method == "PUT":
+                        from local_web.github_client import git_blob_sha
                         self.files[key] = base64.b64decode(payload["content"])
-                        return b"{}"
+                        return json.dumps({"content": {"sha": git_blob_sha(self.files[key])}}).encode()
                     if method == "DELETE":
                         return b"{}" if self.files.pop(key, None) else (_ for _ in ()).throw(GitHubAPIError(404, "nope"))
                 raise AssertionError((method, path))
@@ -538,6 +538,9 @@ class TalkUploadQueueTest(unittest.TestCase):
             def ensure_branch(self, branch, default_branch="main"):
                 return "sha"
 
+            def branch_path_exists(self, branch, path):
+                return False
+
             def set_timeout(self, timeout):
                 pass
 
@@ -595,6 +598,9 @@ class TalkUploadQueueTest(unittest.TestCase):
 
             def ensure_branch(self, branch, default_branch="main"):
                 return "sha"
+
+            def branch_path_exists(self, branch, path):
+                return any(name.startswith(path + "/") for name in self.files)
 
             def set_timeout(self, timeout):
                 self.timeouts.append(timeout)

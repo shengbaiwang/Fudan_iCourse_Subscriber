@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -71,13 +72,18 @@ def run_lecture_process(payload, timeout, *, command=None):
                 signal.signal(signal.SIGTERM, previous)
 
 
-def drive_lectures(client, db, reporter, lectures, check_session, *, local=False):
+def drive_lectures(client, db, reporter, lectures, check_session, *, local=False, deadline=None):
     from src.runtime.progress import emit, note_saved
 
     timeout = lecture_timeout()
     emit("queue", total=len(lectures))
     completed = failed = 0
     for index, (course_id, course_title, lecture) in enumerate(lectures, 1):
+        # The cloud job has another hour after the soft limit. Let the
+        # current worker finish, reserving at least 15 min for publication.
+        if deadline is not None and time.time() >= deadline:
+            reporter.info("已到本轮时间上限，保存剩余课次。")
+            break
         sub_id = str(lecture["sub_id"])
         emit("lecture", sub_id=sub_id, course_id=course_id, index=index,
              total=len(lectures), title=lecture.get("sub_title", ""))

@@ -20,7 +20,8 @@ from uuid import uuid4
 
 import yaml
 
-from . import note_edits
+from src.ai.title import balanced_title
+from . import note_edits, vault_catalog, problem_index
 from .note_folders import validate_tree
 from .notebook import NoteConflict
 from .obsidian_appearance import AppearanceSync
@@ -39,10 +40,14 @@ def content_hash(row):
 
 
 def component(value):
-    value = re.sub(r'[\x00-\x1f/\\:*?"<>|]', '＿', value).strip(' .')[:180]
-    while len(value.encode('utf-8')) > 200:
-        value = value[:-1]
-    return value or '未命名笔记'
+    value = re.sub(r'[\x00-\x1f/\\:*?"<>|]', '＿', value).strip(' .')
+    limit = min(len(value), 180)
+    while limit > 0:
+        candidate = balanced_title(value, limit)
+        if len(candidate.encode('utf-8')) <= 200:
+            return candidate or '未命名笔记'
+        limit -= 1
+    return '未命名笔记'
 
 
 class SharedNotes:
@@ -67,6 +72,10 @@ class SharedNotes:
         self.state = None
         self.file_cache = {}
         self.library.shared = self.enabled
+        if self.enabled:
+            with self.book.connect() as db, db:
+                db.execute("INSERT OR IGNORE INTO note_organization_state VALUES ('shared-vault')")
+        self.explicit_root = set()
 
     def status(self):
         return {'enabled': self.enabled, 'path': str(self.root or ''), 'error': self.error,
@@ -122,7 +131,7 @@ class SharedNotes:
                 self.state = json.loads(state.read_text('utf-8')) if state.exists() else {'version': 1, 'notes': {}, 'folders': {}}
                 if not isinstance(self.state, dict):
                     raise ValueError('共享笔记索引无效，已暂停写入')
-                if self.state.get('version') != 1 or not isinstance(self.state.get('notes'), dict) or not isinstance(self.state.get('folders'), dict):
+                if self.state.get('version') not in (1, 2) or not isinstance(self.state.get('notes'), dict) or not isinstance(self.state.get('folders'), dict):
                     raise ValueError('共享笔记索引无效，已暂停写入')
                 course_folders = self.state.get('course_folders', {})
                 if not isinstance(course_folders, dict) or not all(isinstance(key, str) and isinstance(value, str) for key, value in course_folders.items()):
@@ -153,9 +162,15 @@ class SharedNotes:
                         key = args[0] + ':' + args[1]
                     if key and any(item['id'] == key for item in self.conflicts):
                         raise NoteConflict('笔记已在另一窗口或 Obsidian 修改，请先比较并合并；当前草稿已保留')
+                    self.check_app_move(function, args)
                     result = function(*args, **kwargs)
                     if function.__name__.startswith(('save', 'move', 'delete', 'restore', 'set_', 'resolve')):
-                        self.reconcile()
+                        if function == self.library.move_note and len(args) >= 3 and not args[2]:
+                            self.explicit_root.add(args[0] + ':' + args[1])
+                        try:
+                            self.reconcile()
+                        finally:
+                            self.explicit_root.clear()
                     self.error = ''
                     if isinstance(result, dict) and 'body' in result and 'id' in result:
                         if result.get('kind') in {'personal', 'course', 'talk'}:
@@ -259,7 +274,17 @@ class SharedNotes:
             front['sea_source_id'] = row['source_id']
             if row.get('course_id'):
                 front['sea_course_id'] = row['course_id']
+        front.update(self.properties(row))
+        if row['id'] in (self.state or {}).get('index_pages', []):
+            classes = front.get('cssclasses', [])
+            front['cssclasses'] = list(dict.fromkeys([*(classes if isinstance(classes, list) else [classes]), 'sea-index']))
         return '---\n' + yaml.safe_dump(front, allow_unicode=True, sort_keys=False).rstrip() + '\n---\n' + row['body']
+
+    def properties(self, row):
+        catalog = (self.state or {}).get('catalog', {}).get(row['id'], {})
+        return {'course': row.get('source_label', '') if row['kind'] == 'course' else '',
+                'category': catalog.get('category') or vault_catalog.subject(row.get('source_label', '') if row['kind'] == 'course' else row['title'], row['kind']),
+                'topics': catalog.get('topics', []), 'status': catalog.get('status') or vault_catalog.status(row)}
 
     def rows(self):
         rows = [self.library._personal(row) for row in self.book.list()]
@@ -342,12 +367,12 @@ class SharedNotes:
         validate_tree(disk_rows)
         with self.book.connect() as db, db:
             for row in disk_rows:
-                db.execute('INSERT INTO note_folders VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,parent_id=excluded.parent_id', (row['id'], row['name'], row['parent_id']))
+                db.execute('INSERT INTO note_folders VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,parent_id=excluded.parent_id WHERE note_folders.name != excluded.name OR note_folders.parent_id != excluded.parent_id', (row['id'], row['name'], row['parent_id']))
             # Missing disk folders are external deletions; new DB folders still
             # need materialization below. Do not interpret a missing vault as deletion.
             missing = set(baseline) - set(on_disk) - retiring
             for key in missing:
-                db.execute("UPDATE note_locations SET folder_id='',revision=revision+1 WHERE folder_id=?", (key,))
+                db.execute("DELETE FROM note_locations WHERE folder_id=?", (key,))
                 db.execute('DELETE FROM note_folders WHERE id=?', (key,))
         current = self.folder_paths(self.library.metadata()['folders'])
         for key, path in current.items():
@@ -360,13 +385,12 @@ class SharedNotes:
                 self.atomic(marker, json.dumps({'id': key}), None)
         return current, retiring
 
-    def seed_courses(self):
+    def seed_courses(self, rows):
         # Preserve the existing per-course placements before switching to files.
         # Remember folder identity so newly generated lectures follow a course
         # folder even after the user has renamed or moved that directory.
         initial = not self.state.get('initialized')
         metadata = self.library.metadata()
-        rows = self.rows()
         courses = self.state.setdefault('course_folders', {})
         folders = {folder['id']: folder for folder in metadata['folders']}
         baseline = self.state['notes']
@@ -378,30 +402,128 @@ class SharedNotes:
                     counts.setdefault(row['course_id'], {}).setdefault(folder, 0)
                     counts[row['course_id']][folder] += 1
             courses.update({course: max(options, key=options.get) for course, options in counts.items()})
-        for row in rows.values():
-            if row['kind'] != 'course':
-                continue
-            if row['folder_id'] or not initial and row['id'] in baseline:
-                continue
-            course = row['course_id']
-            if courses.get(course) not in folders:
-                parent = metadata['locations'].get('course-group:' + course, {}).get('folder_id', '')
-                if parent not in folders:
-                    parent = ''
-                name = component(row['source_label'])[:60]
-                folder = folders[parent] if parent and folders[parent]['name'] == name else None
-                folder = folder or next((item for item in folders.values() if item['parent_id'] == parent and item['name'] == name), None)
-                folder = folder or self.library.save_folder(name, parent_id=parent)
-                courses[course] = folder['id']
+        def ensure(name, parent=''):
+            folder = next((f for f in folders.values() if f['parent_id'] == parent and f['name'] == name), None)
+            if not folder:
+                folder = self.library.save_folder(name, parent_id=parent)
                 folders[folder['id']] = folder
-            self.location(row['id'], courses[course])
+            return folder['id']
+
+        for row in rows.values():
+            if row['kind'] == 'personal':
+                continue
+            problem_index.register(self.state, row)
+            if row['id'] in baseline or row['folder_id'] and not self.state.get('problem_index'):
+                continue
+            props = self.properties(row)
+            if props['status'] == 'missing_audio':
+                target = ensure(vault_catalog.REVIEW)
+                title = vault_catalog.missing_title(row)
+                self.save_text(row, title, row['body'])
+                row.update(title=title, manually_edited=True)
+            elif row['kind'] == 'talk':
+                target = ensure(props['category'], ensure(vault_catalog.TALKS))
+            else:
+                course = row['course_id']
+                target = courses.get(course)
+                if target not in folders:
+                    parent = ensure(props['category'], ensure(vault_catalog.COURSES))
+                    name = component(row['source_label'])[:60]
+                    legacy = metadata['locations'].get('course-group:' + course, {}).get('folder_id')
+                    if legacy in folders and folders[legacy]['name'] == name and not folders[legacy]['parent_id']:
+                        folders[legacy] = self.library.save_folder(name, legacy, parent)
+                    target = ensure(name, parent)
+                    courses[course] = target
+            self.location(row['id'], target)
+
+    def check_route(self, key, parent, folder_id=None, course_id=None):
+        if not self.state.get('index_stamps'):
+            return
+        props = self.state.get('catalog', {}).get(key, {})
+        parts = parent.split('/')
+        if key in self.state.get('index_pages', []):
+            expected = props.get('category')
+            valid = parent == '' if expected == '总览' else bool(expected and parts[0][:3] == expected[:3])
+        elif props.get('status') == 'missing_audio':
+            valid = parts[0] == vault_catalog.REVIEW
+        elif key.startswith('course:'):
+            subjects = {name for name, _ in vault_catalog.SUBJECTS} | {'待分类'}
+            valid = len(parts) >= 3 and parts[0] == vault_catalog.COURSES and parts[1] in subjects
+            expected = self.state.get('course_folders', {}).get(str(course_id))
+            if expected:
+                valid = valid and folder_id == expected
+        elif key.startswith('talk:'):
+            valid = len(parts) >= 2 and parts[0] == vault_catalog.TALKS and parts[1] in {n for n,_ in vault_catalog.SUBJECTS}
+        else:
+            return
+        if not valid:
+            raise ValueError(f'目标不符合共享目录归档规则：{key} → {parent or "根目录"}')
+
+    def check_app_move(self, function, args):
+        if not self.state.get('index_stamps'):
+            return
+        library = self.library
+        if function == library.move_note:
+            kind, source, folder = args[:3]
+            row = library.get(kind, source)
+            self.check_route(row['id'], self.state['folders'].get(folder, ''), folder, row.get('course_id'))
+        elif function in (library.save_folder, library.move_folder, library.delete_folder):
+            key = args[1] if function == library.save_folder and len(args) > 1 else args[0]
+            old = self.state['folders'].get(key)
+            if not old:
+                return
+            if function == library.delete_folder:
+                replacement = ''
+            elif function == library.move_folder:
+                replacement = '/'.join(filter(None, [self.state['folders'].get(args[1], ''), Path(old).name]))
+            else:
+                replacement = '/'.join(filter(None, [old.rpartition('/')[0], args[0]]))
+            for note, entry in self.state['notes'].items():
+                parent = entry['path'].rpartition('/')[0]
+                if not entry.get('deleted') and (parent == old or parent.startswith(old + '/')):
+                    self.check_route(note, replacement + parent[len(old):] if replacement else '')
+
+    def guard_locations(self):
+        active = {k: v for k, v in self.state['notes'].items() if not v.get('deleted')}
+        if not active:
+            return
+        directories, files = self.scan()
+        actual = {item['id']: path for path, item in files.items()}
+        if len(active) >= 20 and not files:
+            raise ValueError('共享目录所有笔记暂不可见，已中止同步')
+        locations = self.library.metadata()['locations']
+        pending = []
+        for key, old in active.items():
+            folder = old.get('folder_id')
+            path = actual.get(key)
+            if not folder or not path:
+                continue
+            if '/' not in path or not locations.get(key, {}).get('folder_id'):
+                pending.append(key)
+        if len(pending) > len(active) * .05 and (len(active) >= 20 or len(pending) > 1):
+            raise ValueError(f'检测到 {len(pending)}/{len(active)} 篇笔记向根目录移动，已中止同步')
+        if self.state.get('index_stamps'):
+            for path, item in files.items():
+                if item['id'] in active:
+                    parent = path.rpartition('/')[0]
+                    self.check_route(item['id'], parent, directories.get(parent), item['front'].get('sea_course_id'))
+        for path, marker in directories.items():
+            if marker is None and path in self.state['folders'].values():
+                raise ValueError(f'已有目录缺失身份标记：{path}')
 
     def reconcile(self):
         self.conflicts = []
-        self.seed_courses()
+        self.guard_locations()
+        # A course refresh can publish new lectures during folder sync.
+        # Only publish sources classified in this pass. Later arrivals wait
+        # for the next pass, even when a course already has a mapped folder.
+        rows = self.rows()
+        self.seed_courses(rows)
         paths, retiring = self.folders()
         _, files = self.scan()
-        rows = self.rows()
+        metadata = self.library.metadata()
+        for row in rows.values():
+            self.library._location(row, metadata)
         baseline = self.state['notes']
         seen = set()
         moves = {}
@@ -447,29 +569,36 @@ class SharedNotes:
             row = rows[key]
             seen.add(key)
             old = baseline.get(key)
-            if old and path == old['path']:
+            if old and Path(path).name == Path(old['path']).name:
                 item['title'] = old.get('title', item['title'])
             parent = path_ids.get(path.rpartition('/')[0])
             if parent is None:  # App removed this folder: notes will move below.
                 parent = row['folder_id']
             # Older application builds may collapse per-lecture locations back
             # into course groups. A missing index row cannot move a vault file.
-            if old and old.get('folder_id') and not row['folder_id'] and parent:
-                with self.book.connect() as db:
-                    indexed = db.execute('SELECT 1 FROM note_locations WHERE reference=?', (key,)).fetchone()
-                if not indexed:
-                    self.location(key, parent)
-                    row = self.library.get(row['kind'], row['source_id'])
-                    rows[key] = row
+            if old and old.get('folder_id') and not row['folder_id'] and parent and key not in self.explicit_root:
+                self.location(key, parent)
+                row['folder_id'] = parent
+            if self.state.get('index_stamps') and row['kind'] != 'personal':
+                destination = paths[row['folder_id']]
+                self.check_route(key, destination, row['folder_id'], row.get('course_id'))
+                parts = destination.split('/')
+                if len(parts) > 1 and parts[0] in (vault_catalog.COURSES, vault_catalog.TALKS):
+                    self.state['catalog'][key]['category'] = parts[1]
             disk_changed = not old or digest(item['raw']) != old['raw_hash'] or path != old['path']
             app_changed = old and content_hash(row) != old['app_hash']
             if disk_changed and app_changed and (row['title'], row['body']) != (item['title'], item['body']):
                 self.conflicts.append({'id': key, 'path': path, 'reason': '两端均有修改，请比较后合并'})
                 continue
+            disk_moved = old is None or parent != old.get('folder_id') and path != old['path']
+            if disk_moved and old and row['folder_id'] not in (old.get('folder_id'), parent):
+                self.conflicts.append({'id': key, 'path': path, 'reason': '两端均已移动，请比较位置'})
+                continue
             if disk_changed:
                 if (row['title'], row['body']) != (item['title'], item['body']):
                     self.save_text(row, item['title'], item['body'])
-                self.location(key, parent)
+                if disk_moved:
+                    self.location(key, parent)
                 row = self.library.get(row['kind'], row['source_id'])
                 rows[key] = row
             # First publication freezes generated text. Later AI outputs remain
@@ -479,9 +608,9 @@ class SharedNotes:
             wanted = self.note_path(row, paths)
             if old and not old.get('rename') and not disk_changed and row['title'] == old.get('title', Path(old['path']).stem) and row['folder_id'] == old.get('folder_id'):
                 wanted = old['path']
-            if disk_changed:
+            if disk_changed and row['folder_id'] == parent:
                 wanted = path
-            raw = item['raw'] if item['id'] == key and not app_changed else self.render(row, item)
+            raw = item['raw'] if item['id'] == key and not app_changed and all(item['front'].get(k) == v for k, v in self.properties(row).items()) else self.render(row, item)
             if item['id'] != key:
                 raw = self.render(row, item)
             if wanted != path:
@@ -489,11 +618,13 @@ class SharedNotes:
                 if target.exists():
                     wanted = self.unique_path(wanted, key)
                 # Keep links inside a moved note pointing at their original files.
+                original_body = row['body']
                 row['body'] = self.rebase(row['body'], path, wanted)
                 raw = self.render(row, item)
                 self.atomic(self.root / wanted, raw, None)
                 self.retire_file(key, item, {}, archive=True)
-                self.save_text(row, row['title'], row['body'])
+                if original_body != row['body']:
+                    self.save_text(row, row['title'], row['body'])
             elif raw != item['raw']:
                 self.archive(key, item['raw'])
                 self.atomic(self.root / path, raw, item['raw'])
@@ -516,6 +647,7 @@ class SharedNotes:
                 if row['kind'] == 'personal':
                     self.book.save(row['source_id'], row['title'], row['body'], row['revision'], deleted=True)
                 continue
+            self.check_route(key, paths[row['folder_id']], row['folder_id'], row.get('course_id'))
             path = self.unique_path(self.note_path(row, paths), key)
             if row['kind'] != 'personal' and not row.get('manually_edited'):
                 self.save_text(row, row['title'], row['body'])
@@ -525,6 +657,8 @@ class SharedNotes:
             baseline[key] = self.entry(row, path, raw)
         if moves:
             self.repair_links(moves)
+        if self.state.get('problem_index'):
+            problem_index.update(self, self.rows() if moves else rows)
         # App folder deletion removes only empty directories. Attachments survive.
         for key in sorted(retiring, key=lambda key: self.state['folders'][key].count('/'), reverse=True):
             directory = self.safe(self.root / self.state['folders'][key])
@@ -549,6 +683,16 @@ class SharedNotes:
 
     def repair_links(self, moves):
         import posixpath
+        from collections import defaultdict
+        targets = defaultdict(set)
+        previous_paths = {new: old for old, new in moves.items()}
+        for old, new in moves.items():
+            for alias in (old, old.removesuffix('.md'), Path(old).stem):
+                targets[alias].add(new)
+        # A short link may belong to an unmoved namesake.
+        for entry in self.state['notes'].values():
+            if not entry.get('deleted') and entry['path'] not in previous_paths:
+                targets[Path(entry['path']).stem].add(entry['path'])
         blocked = {row['id'] for row in self.conflicts}
         for key, entry in self.state['notes'].items():
             if entry.get('deleted') or key in blocked:
@@ -561,7 +705,7 @@ class SharedNotes:
                 raise NoteConflict('笔记已在另一窗口修改，链接更新已暂停')
             front, body = self.parse(raw)
             current = entry['path']
-            old_source = next((old for old, new in moves.items() if new == current), current)
+            old_source = previous_paths.get(current, current)
             def segment(text):
                 def markdown(match):
                     target = match[2]
@@ -580,13 +724,17 @@ class SharedNotes:
                 def wiki(match):
                     target, alias_sep, alias = match[2].partition('|')
                     target, anchor_sep, anchor = target.partition('#')
-                    choices = [new for old, new in moves.items() if target in (old, old.removesuffix('.md'), Path(old).stem)]
+                    relative_target = posixpath.normpath(posixpath.join(posixpath.dirname(old_source), target))
+                    choices = targets.get(relative_target, set()) or targets.get(target, set())
                     if len(choices) != 1:
                         return match[0]
-                    destination = choices[0].removesuffix('.md')
+                    chosen = next(iter(choices))
+                    if chosen not in previous_paths:
+                        return match[0]
+                    destination = chosen.removesuffix('.md')
                     return match[1] + '[[' + destination + (anchor_sep + anchor if anchor_sep else '') + (alias_sep + alias if alias_sep else '') + ']]'
-                return re.sub(r'(!?)\[\[([^\]]+)\]\]', wiki, text)
-            updated = ''.join(chunk if index % 2 else segment(chunk) for index, chunk in enumerate(re.split(r'(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`)', body)))
+                return re.sub(r'(!?)\[\[((?:[^\[\]\n]|\[[^\[\]\n]*\])+)\]\]', wiki, text)
+            updated = ''.join(chunk if index % 2 else segment(chunk) for index, chunk in enumerate(re.split(r'(<!-- sea:source-list -->[\s\S]*?<!-- /sea:source-list -->|```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`)', body)))
             if updated == body:
                 continue
             row = self.library.get(*key.split(':', 1))
@@ -598,7 +746,7 @@ class SharedNotes:
             self.state['notes'][key] = self.entry(row, current, rendered)
 
     def note_path(self, row, paths):
-        return '/'.join(filter(None, [paths.get(row['folder_id'], ''), component(row['title']) + '.md']))
+        return '/'.join(filter(None, [paths[row['folder_id']], component(row['title']) + '.md']))
 
     def unique_path(self, path, key):
         target = self.safe(self.root / path)

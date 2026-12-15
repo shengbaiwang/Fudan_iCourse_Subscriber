@@ -4,7 +4,9 @@ import json
 import base64
 import hashlib
 import http.client
+import os
 import ssl
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -17,10 +19,29 @@ import certifi
 API_ROOT = "https://api.github.com"
 
 
+def git_blob_sha(data: bytes) -> str:
+    digest = hashlib.sha1(f"blob {len(data)}\0".encode("ascii"))
+    digest.update(data)
+    return digest.hexdigest()
+
+
 class GitHubAPIError(RuntimeError):
-    def __init__(self, status: int, message: str):
+    def __init__(self, status: int, message: str, *, retry_after: float = 0):
         super().__init__(f"GitHub API {status}: {message}")
         self.status = status
+        self.retry_after = retry_after
+
+    @property
+    def retryable(self) -> bool:
+        return self.retry_after > 0 or self.status in {0, 408, 409, 429, 500, 502, 503, 504}
+
+
+class RetryableGitHubError(GitHubAPIError):
+    """A replay-safe recording write the server asked us to resubmit."""
+
+    @property
+    def retryable(self) -> bool:
+        return True
 
 
 @dataclass(frozen=True)
@@ -75,12 +96,7 @@ class GitHubClient:
             headers["Content-Type"] = "application/json"
         request = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(
-                request,
-                timeout=self.timeout,
-                context=self.ssl_context,
-            ) as response:
-                return response.read()
+            return self._send(request)
         except urllib.error.HTTPError as exc:
             try:
                 detail = exc.read(1000).decode("utf-8", "replace")
@@ -91,6 +107,10 @@ class GitHubClient:
             raise GitHubAPIError(0, str(exc.reason)) from exc
         except (OSError, http.client.IncompleteRead) as exc:
             raise GitHubAPIError(0, str(exc)) from exc
+
+    def _send(self, request: urllib.request.Request) -> bytes:
+        with urllib.request.urlopen(request, timeout=self.timeout, context=self.ssl_context) as response:
+            return response.read()
 
     def _json(self, path: str, **kwargs: Any) -> Any:
         return json.loads(self._request(path, **kwargs).decode("utf-8"))
@@ -365,6 +385,15 @@ class GitHubClient:
                                  accept="application/vnd.github.raw+json")
         return base64.b64decode(content)
 
+    def branch_path_exists(self, branch: str, path: str) -> bool:
+        try:
+            self._request(self._contents_path(branch, path), accept="application/vnd.github.object+json")
+        except GitHubAPIError as exc:
+            if exc.status != 404:
+                raise
+            return False
+        return True
+
     def write_branch_file(
         self, branch: str, path: str, data: bytes, message: str
     ) -> None:
@@ -376,12 +405,10 @@ class GitHubClient:
             if exc.status != 404:
                 raise
             sha = None
-        if sha:
-            # A prior PUT may have committed before its response was lost.
-            digest = hashlib.sha1(f"blob {len(data)}\0".encode("ascii"))
-            digest.update(data)
-            if digest.hexdigest() == sha:
-                return
+        expected = git_blob_sha(data)
+        if expected == sha:
+            # A prior PUT committed before its response was lost.
+            return
         payload: dict[str, Any] = {
             "message": message,
             "content": base64.b64encode(data).decode("ascii"),
@@ -392,11 +419,18 @@ class GitHubClient:
         encoded_path = "/".join(
             urllib.parse.quote(part, safe="") for part in path.split("/")
         )
-        self._request(
+        response = self._request(
             f"{self._repo_path}/contents/{encoded_path}",
             method="PUT",
             payload=payload,
         )
+        try:
+            content = json.loads(response)["content"]
+            received = content["sha"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise GitHubAPIError(502, "GitHub 未返回文件的写入确认") from exc
+        if received != expected:
+            raise GitHubAPIError(502, "GitHub 返回的文件校验值不符")
 
     def delete_branch_file(
         self, branch: str, path: str, message: str
@@ -465,3 +499,52 @@ class GitHubClient:
             for item in tree
             if item.get("type") == "blob" and item.get("path")
         }
+
+
+class TalkUploadGitHubClient(GitHubClient):
+    """Use independent limits for metadata requests and recording writes."""
+
+    def push_recording_parts(self, talk_id, blob, chunk_bytes, pending, retry, check_running, confirmed):
+        from .talk_git import push_recording_parts
+        push_recording_parts(self, talk_id, blob, chunk_bytes, pending, retry, check_running, confirmed)
+
+    def _json(self, path: str, **kwargs: Any) -> Any:
+        try:
+            return super()._json(path, **kwargs)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise GitHubAPIError(502, "GitHub 响应不完整，未取得写入确认") from exc
+
+    def _send(self, request: urllib.request.Request) -> bytes:
+        from curl_cffi import CurlHttpVersion, CurlOpt
+        from curl_cffi.requests import Session
+        from curl_cffi.requests.exceptions import RequestException
+
+        timeout = self._default_timeout
+        if request.get_method() == "PUT" or (request.get_method() == "POST" and request.selector.endswith("/git/blobs")):
+            timeout = self.timeout
+        milliseconds = int(timeout * 1000)
+        proxy = os.environ.get("ICOURSE_TALK_HTTPS_PROXY")
+        if not proxy and not urllib.request.proxy_bypass(urllib.parse.urlsplit(request.full_url).hostname):
+            proxy = urllib.request.getproxies().get("https")
+        try:
+            with Session(verify=certifi.where(), proxy=proxy, http_version=CurlHttpVersion.V1_1,
+                         allow_redirects=False, curl_options={
+                CurlOpt.CONNECTTIMEOUT_MS: min(15_000, milliseconds),
+                CurlOpt.TIMEOUT_MS: milliseconds,
+            }) as session:
+                response = session.request(request.get_method(), request.full_url,
+                                           headers=dict(request.header_items()), data=request.data)
+        except RequestException as exc:
+            raise GitHubAPIError(0, str(exc)) from exc
+        if response.status_code >= 300:
+            detail = response.content[:1000].decode("utf-8", "replace")
+            retry_after = 0
+            if response.status_code in {403, 429}:
+                delay = response.headers.get("Retry-After", "")
+                reset = response.headers.get("X-RateLimit-Reset", "")
+                if delay.isdecimal():
+                    retry_after = int(delay)
+                elif response.headers.get("X-RateLimit-Remaining") == "0" and reset.isdecimal():
+                    retry_after = max(1, int(reset) - int(time.time()) + 1)
+            raise GitHubAPIError(response.status_code, detail or response.reason, retry_after=retry_after)
+        return response.content
