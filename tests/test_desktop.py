@@ -48,3 +48,32 @@ def test_application_branding_and_bundle_identity():
     html = (root / 'local_web/static/index.html').read_text()
     assert '<title>丰饶之海</title>' in html
     assert 'branding/icourse-icon-192.png' in html
+
+
+def test_large_library_unlock_is_streamed_and_atomic(tmp_path):
+    import pytest
+    from local_web.state import RuntimeCredentials
+    from src.data.crypto_box import derive_new_password, encrypt
+
+    database = DatabaseManager(tmp_path)
+    credentials = RuntimeCredentials(token='unused', stuid='test', uispsw='test')
+    password = derive_new_password(credentials.stuid, credentials.uispsw)
+    plain = b'SQLite format 3\0' + bytes(2 * 1024 * 1024 - 32)
+    database.library_dir.mkdir()
+    encrypted = encrypt(plain, password)
+    database.persistent_db_path.write_bytes(encrypted)
+    progress = []
+    try:
+        with patch.object(Path, 'read_bytes', side_effect=AssertionError('whole file read')):
+            assert database.unlock_persistent(credentials, progress=progress.append)
+        assert progress == sorted(progress) and progress[-1] == 100 and len(progress) > 1
+        assert database.db_path.read_bytes() == plain
+        assert database.db_path.stat().st_mode & 0o777 == 0o600
+        for damaged in (encrypted[:-1], encrypted[:16], encrypt(b'not SQLite', password)):
+            database.persistent_db_path.write_bytes(damaged)
+            with pytest.raises(ValueError):
+                database.unlock_persistent(credentials)
+            assert database.db_path.read_bytes() == plain
+            assert not (database.db_path.parent / 'icourse.restore.db').exists()
+    finally:
+        database.close()

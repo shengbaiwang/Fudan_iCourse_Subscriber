@@ -3,6 +3,9 @@ import time
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlparse
 
+EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+MIMO_HOSTS = {"api.xiaomimimo.com", "token-plan-cn.xiaomimimo.com"}
+
 GENERATION_DEFAULTS = {
     "timeout_seconds": 600,
     "title_timeout_seconds": 60,
@@ -21,10 +24,18 @@ def generation_policy(value=None):
         value = {}
     if not isinstance(value, dict):
         raise ValueError("generation 必须是 object")
-    unknown = set(value) - GENERATION_DEFAULTS.keys()
+    unknown = set(value) - GENERATION_DEFAULTS.keys() - {"reasoning_efforts"}
     if unknown:
         raise ValueError(f"未知生成设置：{', '.join(sorted(unknown))}")
     policy = {**GENERATION_DEFAULTS, **value}
+    efforts = policy.get("reasoning_efforts", {})
+    if (not isinstance(efforts, dict) or len(efforts) > 30
+            or any(not isinstance(k, str) or not k.strip() or len(k) > 200
+                   or not isinstance(v, str) or v not in EFFORTS | {"enabled"}
+                   for k, v in efforts.items())):
+        raise ValueError("模型思考强度设置无效")
+    if not efforts:
+        policy.pop("reasoning_efforts", None)
     for key, minimum, maximum in (
         ("timeout_seconds", 1, 86400), ("title_timeout_seconds", 1, 86400),
         ("max_retries", 0, 10), ("retry_delay_seconds", 0, 3600),
@@ -123,6 +134,12 @@ def is_openrouter(provider):
 def check_model(provider, model):
     if model not in provider["models"]:
         raise ValueError("模型不在该供应商的已保存配置中")
+    effort = (provider.get("generation") or {}).get("reasoning_efforts", {}).get(model)
+    if effort:
+        host = urlparse(provider.get("base_url", provider.get("default_base_url", ""))).hostname
+        allowed = {"none", "enabled"} if host in MIMO_HOSTS else EFFORTS
+        if effort not in allowed:
+            raise ValueError(f"{model} 的思考强度与当前服务商不匹配，请重新选择")
     if is_openrouter(provider) and (
         model.lower().split(":", 1)[0] in {"openrouter/auto", "openrouter/free", "openrouter/bodybuilder", "openrouter/auto-exacto"}
         or model.startswith(("@", "~")) or "*" in model
@@ -130,20 +147,31 @@ def check_model(provider, model):
         raise ValueError("OpenRouter 必须使用已添加的具体模型 ID，不能自动选模或使用预设")
 
 
-def request_options(provider, model, *, title=False, budget=None):
-    check_model(provider, model)
+def request_options(provider, model, *, title=False, budget=None, probe=False):
     host = urlparse(provider.get("base_url", provider.get("default_base_url", ""))).hostname
     policy = generation_policy(provider.get("generation"))
+    check_model(provider, model)
     options = {"timeout": policy["title_timeout_seconds"] if title else policy["timeout_seconds"]}
+    mimo = host in MIMO_HOSTS
+    effort = policy.get("reasoning_efforts", {}).get(model)
     parameter = policy["token_parameter"]
     if parameter == "auto":
-        parameter = "max_completion_tokens" if host in {"api.xiaomimimo.com", "token-plan-cn.xiaomimimo.com"} else "max_tokens"
+        parameter = "max_completion_tokens" if mimo or host == "api.openai.com" else "max_tokens"
+    if probe:
+        # OpenAI counts reasoning tokens against the same completion budget.
+        budget = 32 if mimo else 2
+        if host == "api.openai.com" or (effort and effort != "none"):
+            budget = 256
     options[parameter] = 256 if title else budget if budget is not None else policy["output_tokens"]
-    if host in {"api.xiaomimimo.com", "token-plan-cn.xiaomimimo.com"}:
-        options["extra_body"] = {"thinking": {"type": "disabled"}}
     if is_openrouter(provider):
         # Only this saved model may answer; fallback stays in our saved order.
         options["extra_body"] = {"models": [model]}
+        if effort:
+            options["extra_body"]["reasoning"] = {"effort": effort}
+    elif mimo:
+        options["extra_body"] = {"thinking": {"type": "enabled" if effort == "enabled" else "disabled"}}
+    elif effort:
+        options["reasoning_effort"] = effort
     return options
 
 

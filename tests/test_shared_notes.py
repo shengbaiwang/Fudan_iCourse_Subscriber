@@ -460,3 +460,23 @@ def test_managed_catalog_blocks_new_unrouted_source_before_first_write(vault, mo
     assert not any(f['id'] == 'course:pending' for f in shared.scan()[1].values())
     sync(shared)
     assert shared.state['notes']['course:pending']['folder_id']
+
+
+def test_startup_reads_share_scan_but_edit_detects_external_change(vault, monkeypatch):
+    from unittest.mock import Mock
+
+    root, app, shared, personal, _, _ = vault
+    monkeypatch.setattr(shared, 'thread', Mock(**{'is_alive.return_value': True}))
+    reconcile = Mock(wraps=shared.reconcile)
+    monkeypatch.setattr(shared, 'reconcile', reconcile)
+    sync(shared)
+    first = shared.call(shared.library.list)
+    row = shared.call(shared.library.get, 'personal', personal['id'])
+    assert row['id'] in {item['id'] for item in first['notes']}
+    assert reconcile.call_count == 1
+    path = note_path(root, shared, row['id'])
+    path.write_text(path.read_text() + '\n外部更新')
+    with pytest.raises(NoteConflict):
+        shared.call(shared.save_personal, personal['id'], row['title'], '过时', row['revision'])
+    assert '外部更新' in path.read_text()
+    assert reconcile.call_count >= 2

@@ -145,6 +145,12 @@ Obsidian Vault；该同步不会要求电脑常开，也不会覆盖检测到手
 重新生成摘要；每个课次会保留不同模型的最新版本，可在摘要页多选并排对比，当前版本
 仍会更新 `summary_model`。
 
+在“模型与 API”中，每个模型可以单独选择思考强度。设置跟随模型 ID，调整调用顺序不会改变它。
+选择“服务商默认”时不额外指定强度。不同模型支持的档位不同，遇到参数错误可恢复默认。
+OpenAI 直连的输出预算参数自动使用 `max_completion_tokens`，手动指定的参数仍优先。
+OpenRouter 使用 `reasoning.effort`，小米 MiMo 使用思考开关并沿用原先的默认关闭设置。
+测试首个模型使用当前草稿中的选项，保存后再用于课程、讲座和模型对比。
+
 小米 MiMo 的按量付费 Base URL 为 `https://api.xiaomimimo.com/v1`（见
 [官方接入文档](https://mimo.mi.com/docs/zh-CN/quick-start/summary/first-api-call)）。
 控制台、模型目录和摘要运行时会自动为该官方域名的根地址补上 `/v1`，也接受粘贴

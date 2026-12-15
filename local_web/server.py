@@ -13,7 +13,7 @@ import secrets
 import sqlite3
 import uuid
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
@@ -112,6 +112,7 @@ class ProviderTestRequest(BaseModel):
     api_key_env: str
     model: str
     api_key: SecretStr = Field(min_length=1)
+    generation: dict | None = None
 
 
 class ObsidianPreviewRequest(BaseModel):
@@ -272,7 +273,10 @@ def create_app(
     talk_jobs: TalkJobs | None = None,
     talk_uploads: TalkUploadQueue | None = None,
     notebook: Notebook | None = None,
+    startup_progress: Callable[[str], None] | None = None,
 ) -> FastAPI:
+    if startup_progress:
+        startup_progress("settings")
     runtime = state or RuntimeState()
     db = database or DatabaseManager()
     talks = talk_store or TalkStore()
@@ -323,12 +327,26 @@ def create_app(
     atexit.register(local_runs.close)
     if runtime.credentials:
         try:
-            db.unlock_persistent(runtime.credentials)
+            if startup_progress:
+                startup_progress("unlock 0")
+                last = 0
+
+                def report(percent: int):
+                    nonlocal last
+                    if percent >= last + 5 or percent == 100:
+                        startup_progress(f"unlock {percent}")
+                        last = percent
+
+                db.unlock_persistent(runtime.credentials, progress=report)
+            else:
+                db.unlock_persistent(runtime.credentials)
             runtime.database_path = db.db_path if db.db_path.is_file() else None
             runtime.commit_sha = db.commit_sha
         except (OSError, ValueError) as exc:
             runtime.last_sync_error = str(exc)
 
+    if startup_progress:
+        startup_progress("prepare")
     auto_update_lock = threading.Lock()
     auto_update_running = False
 
@@ -747,6 +765,7 @@ def create_app(
                             "base_url": payload.base_url,
                             "api_key_env": payload.api_key_env,
                             "models": [payload.model],
+                            "generation": payload.generation,
                         }
                     ],
                 }
@@ -765,6 +784,7 @@ def create_app(
                 provider["default_base_url"],
                 provider["models"][0],
                 api_key,
+                generation=provider["generation"],
             )
         except (ValueError, ProviderTestError, GitHubAPIError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1610,9 +1630,21 @@ def main() -> None:
         listener.bind(("127.0.0.1", args.port))
         listener.listen(128)
         port = listener.getsockname()[1]
-        application = create_app()
+        application = create_app(startup_progress=lambda stage: print("SEA_PROGRESS " + stage, flush=True))
+        server = uvicorn.Server(uvicorn.Config(application, log_level="warning"))
+        parent = os.environ.get("SEA_DESKTOP_PARENT_PID")
+        if parent:
+            # A force-quit shell cannot send SIGTERM. Stop its private server
+            # through the normal lifespan so it releases the shared vault.
+            def watch_parent():
+                while not server.should_exit:
+                    if str(os.getppid()) != parent:
+                        server.should_exit = True
+                        return
+                    threading.Event().wait(2)
+            threading.Thread(target=watch_parent, name="desktop-parent", daemon=True).start()
         print("SEA_READY " + json.dumps({"url": f"http://127.0.0.1:{port}"}), flush=True)
-        uvicorn.Server(uvicorn.Config(application, log_level="warning")).run(sockets=[listener])
+        server.run(sockets=[listener])
         listener.close()
         return
 

@@ -368,6 +368,10 @@ mark.user-highlight:hover { background:var(--hl-hover); }
 .provider-models { border-top:1px solid var(--line); padding-top:20px; }
 .provider-models>input { margin-top:14px; }
 .provider-model-list { margin:10px 0; }
+.provider-model-list .provider-model-row { flex-wrap:wrap; }
+.provider-model-list .model-id { flex-basis:112px; }
+.provider-model-row .model-effort { display:flex; flex-direction:row; align-items:center; gap:6px; margin:0; font-size:12px; white-space:nowrap; }
+.provider-model-row .model-effort select { width:auto; max-width:132px; min-height:32px; padding:5px 8px; font-size:13px; }
 .provider-model-row { display:flex; align-items:center; gap:10px; padding:12px 0; border-bottom:1px solid var(--line); }
 .model-id { flex:1; min-width:0; overflow-wrap:anywhere; font:12px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace; }
 .provider-model-row .provider-controls { flex-shrink:0; }

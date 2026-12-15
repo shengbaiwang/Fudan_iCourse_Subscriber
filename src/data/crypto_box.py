@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from typing import Callable
+from typing import BinaryIO, Callable
 
 from Crypto.Cipher import AES
 from Crypto.Hash import SHA256
@@ -120,6 +120,28 @@ def decrypt(blob: bytes, password: str,
     key, iv = _derive_key_iv(password, salt, iterations)
     cipher = AES.new(key, AES.MODE_CBC, iv)
     return unpad(cipher.decrypt(ct), AES.block_size)
+
+
+def decrypt_stream(source: BinaryIO, destination: BinaryIO, *,
+                   password: str, progress: Callable[[int], None] | None = None) -> None:
+    """Restore a v2 envelope to a private staging file. Discard it on any error."""
+    header = source.read(len(MAGIC) + SALT_SIZE)
+    if len(header) != len(MAGIC) + SALT_SIZE or not header.startswith(MAGIC):
+        raise ValueError("invalid encrypted library header")
+    key, iv = _derive_key_iv(password, header[len(MAGIC):], NEW_ITERATIONS)
+    cipher = AES.new(key, AES.MODE_CBC, iv)
+    consumed = len(header)
+    block = source.read(1024 * 1024)
+    if not block:
+        raise ValueError("empty encrypted library")
+    while block:
+        following = source.read(1024 * 1024)
+        plain = cipher.decrypt(block)
+        destination.write(plain if following else unpad(plain, AES.block_size))
+        consumed += len(block)
+        if progress:
+            progress(consumed)
+        block = following
 
 
 def decrypt_with_fallback(blob: bytes, *, stuid: str, uispsw: str,

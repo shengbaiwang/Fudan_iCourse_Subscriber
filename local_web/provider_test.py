@@ -9,8 +9,8 @@ from typing import Any
 
 import certifi
 
-from src.ai.model_policy import check_model, is_openrouter
-from src.runtime.model_config import is_mimo_url, normalize_base_url
+from src.ai.model_policy import is_openrouter, request_options
+from src.runtime.model_config import normalize_base_url
 
 
 class ProviderTestError(RuntimeError):
@@ -26,20 +26,15 @@ def test_provider(
     model: str,
     api_key: str,
     timeout: int = 30,
+    *, generation: dict | None = None,
 ) -> dict[str, Any]:
     """Make a minimal OpenAI-compatible request with a user-supplied key."""
     base_url = normalize_base_url(base_url)
-    provider = {"base_url": base_url, "models": [model]}
-    check_model(provider, model)
+    provider = {"base_url": base_url, "models": [model], "generation": generation}
     endpoint = base_url + "/chat/completions"
-    # MiMo documents max_completion_tokens and enables reasoning by default.
-    # Disable it for this tiny connectivity probe, not for real summaries.
-    limits = (
-        {"max_completion_tokens": 32, "thinking": {"type": "disabled"}}
-        if is_mimo_url(base_url) else {"max_tokens": 2}
-    )
-    if is_openrouter(provider):
-        limits["models"] = [model]
+    limits = request_options(provider, model, probe=True)
+    limits.pop("timeout")
+    limits.update(limits.pop("extra_body", {}))
     payload = json.dumps(
         {
             "model": model,

@@ -21,5 +21,7 @@ elif '--worker' in sys.argv:
     from scripts.run_console_job import run
     raise SystemExit(run(json.loads(sys.stdin.readline())))
 else:
+    if os.environ.get("SEA_DESKTOP_TOKEN"):
+        print("SEA_PROGRESS loading", flush=True)
     from local_web.server import main
     main()

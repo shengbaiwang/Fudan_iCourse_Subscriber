@@ -72,7 +72,7 @@ final class SeaApplication: NSObject, NSApplicationDelegate, WKNavigationDelegat
         window.center()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-        web.loadHTMLString("<html><body style='margin:0;background:#fafcfd;color:#1e5085;display:grid;place-items:center;height:100vh;font:18px -apple-system'><div>丰饶之海<span style='display:block;margin-top:15px;font-size:12px;color:#6f747c'>正在打开资料库…</span></div></body></html>",baseURL: nil)
+        web.loadHTMLString("<html><body style='margin:0;background:#fafcfd;color:#1e5085;display:grid;place-items:center;height:100vh;font:18px -apple-system'><div style='text-align:center'>丰饶之海<span id='startup' style='display:block;margin-top:15px;font-size:12px;color:#6f747c'>正在打开资料库…</span></div></body></html>",baseURL: nil)
         startBackend()
     }
 
@@ -100,6 +100,7 @@ final class SeaApplication: NSObject, NSApplicationDelegate, WKNavigationDelegat
             env["SEA_SHARED_NOTES_DIR"] = path
         }
         env["SEA_DESKTOP_TOKEN"] = token
+        env["SEA_DESKTOP_PARENT_PID"] = String(ProcessInfo.processInfo.processIdentifier)
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         env["PYTHONUNBUFFERED"] = "1"
         process.environment = env
@@ -120,13 +121,38 @@ final class SeaApplication: NSObject, NSApplicationDelegate, WKNavigationDelegat
         backend = process
         do { try process.run() }
         catch { fail("资料库服务无法启动。请确认应用完整后重新打开。"); return }
-        startupTimer = Timer.scheduledTimer(withTimeInterval: 40,repeats: false) { [weak self] _ in self?.fail("打开资料库超时，请退出后重试。") }
+        resetStartupTimer()
+    }
+
+    private func resetStartupTimer() {
+        startupTimer?.invalidate()
+        startupTimer = Timer.scheduledTimer(withTimeInterval: 120, repeats: false) { [weak self] _ in
+            guard let self, self.baseURL == nil, !self.quitting else { return }
+            self.fail("打开资料库已两分钟没有进展，请退出后重试。")
+        }
     }
 
     private func receive(_ text: String) {
         output += text
         while let end = output.firstIndex(of: "\n") {
             let line = String(output[..<end]); output.removeSubrange(...end)
+            guard !stopping, !quitting, baseURL == nil else { continue }
+            if line.hasPrefix("SEA_PROGRESS ") {
+                let stage = line.dropFirst(13)
+                let message: String
+                switch stage {
+                case "loading": message = "正在启动本机服务…"
+                case "settings": message = "正在读取本机设置…"
+                case "prepare": message = "正在准备资料库界面…"
+                default:
+                    guard stage.hasPrefix("unlock "), let percent = Int(stage.dropFirst(7)),
+                          (0...100).contains(percent) else { continue }
+                    message = "正在解锁课程资料库 · \(percent)%"
+                }
+                resetStartupTimer()
+                js("document.getElementById('startup')?.replaceChildren('\(message)')")
+                continue
+            }
             if line.hasPrefix("SEA_READY "), let data = line.dropFirst(10).data(using:.utf8),
                let value = try? JSONSerialization.jsonObject(with:data) as? [String:String],
                let address = value["url"], let url = URL(string:address) {
@@ -139,9 +165,13 @@ final class SeaApplication: NSObject, NSApplicationDelegate, WKNavigationDelegat
     }
 
     private func fail(_ text: String) {
+        guard !stopping else { return }
+        stopping = true
         startupTimer?.invalidate()
         let alert = NSAlert(); alert.messageText = "丰饶之海"; alert.informativeText = text; alert.addButton(withTitle:"退出")
-        alert.runModal(); stopping = true; backend?.terminate(); NSApp.terminate(nil)
+        alert.runModal()
+        if let backend, backend.isRunning { backend.terminate() }
+        NSApp.terminate(nil)
     }
 
     private func installMenu() {
@@ -187,7 +217,7 @@ final class SeaApplication: NSObject, NSApplicationDelegate, WKNavigationDelegat
     @objc private func search() { js("showView('search');document.getElementById('search').focus()") }
     @objc private func reading() { js("if(document.body.dataset.view==='notes')document.getElementById('note-mode').click()") }
     @objc private func theme() { js("document.getElementById('theme-toggle').click()") }
-    @objc private func about() { NSApp.orderFrontStandardAboutPanel(options:[.applicationName:applicationName,.applicationVersion:Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "1.0.1",.credits:NSAttributedString(string:"一座属于自己的知识库。")]) }
+    @objc private func about() { NSApp.orderFrontStandardAboutPanel(options:[.applicationName:applicationName,.applicationVersion:Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "1.0.6",.credits:NSAttributedString(string:"一座属于自己的知识库。")]) }
     @objc private func reloadDevelopment() {
         guard development != nil, baseURL != nil, !quitting else { return }
         web.callAsyncJavaScript("if(window.SeaNotebook) await window.SeaNotebook.flush(); if(window.SeaTalkUploads) await window.SeaTalkUploads.flush(); return true;",arguments:[:],in:nil,in:.page) { [weak self] result in

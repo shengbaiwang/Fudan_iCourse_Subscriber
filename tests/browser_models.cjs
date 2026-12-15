@@ -35,6 +35,7 @@ const root = path.resolve(process.env.MODEL_STATIC_ROOT || path.join(__dirname, 
       switch (url.pathname.slice('/api/local'.length)) {
         case '/status': return json({configured:true,database_ready:true,repository:{owner:'test',repo:'fixture'},database:{courses:0,lectures:0,ready:0},update:{state:'current'}});
         case '/courses': case '/workflows': case '/notebook': return json([]);
+        case '/note-library': return json({notes:[],folders:[],shared:{enabled:false}});
         case '/course-zones': return json({zones:{}});
         case '/runs': return json({jobs:[]});
         case '/sync': return json({unchanged:true});
@@ -55,6 +56,7 @@ const root = path.resolve(process.env.MODEL_STATIC_ROOT || path.join(__dirname, 
           return json({models:['alpha-pro','alpha-directory','other-model']});
         case '/model-providers/test':
           assert.equal(request.postDataJSON().base_url, 'https://api.xiaomimimo.com/v1');
+          assert.equal(request.postDataJSON().generation.reasoning_efforts['alpha-pro'], 'enabled');
           return json({model:request.postDataJSON().model,latency_ms:12});
         default: throw new Error(`Unexpected request ${url.pathname}`);
       }
@@ -66,6 +68,11 @@ const root = path.resolve(process.env.MODEL_STATIC_ROOT || path.join(__dirname, 
     assert.equal(await page.locator('.provider-card').count(),1);
     assert.equal(await page.locator('.provider-nav-item').count(),2);
     assert.equal(await page.locator('#model-save-button').isDisabled(),true);
+    const effort = page.getByLabel('思考强度 alpha-pro', {exact:true});
+    assert.equal(await effort.inputValue(), '');
+    await effort.selectOption('high');
+    assert.equal(await page.getByLabel('思考强度 alpha-fast', {exact:true}).inputValue(), '');
+    await effort.selectOption('');
     await page.locator('.provider-advanced summary').click();
     assert.equal(await page.getByLabel('笔记请求等待（秒）').inputValue(), '600');
     await page.getByLabel('笔记请求等待（秒）').fill('900');
@@ -76,6 +83,8 @@ const root = path.resolve(process.env.MODEL_STATIC_ROOT || path.join(__dirname, 
     await page.getByLabel('Base URL', {exact:true}).fill('https://api.xiaomimimo.com');
     await page.locator('#model-provider-list').getByLabel('API Key', {exact:true}).fill('synthetic-key');
     assert.equal(await page.getByLabel('Base URL', {exact:true}).inputValue(), 'https://api.xiaomimimo.com/v1');
+    await effort.selectOption('enabled');
+    await page.getByLabel('思考强度 alpha-fast', {exact:true}).selectOption('none');
     await page.getByRole('button',{name:'获取模型',exact:true}).click();
     await page.getByText(/synthetic directory failure/).waitFor();
     await page.getByRole('button',{name:'重新获取',exact:true}).click();
@@ -132,6 +141,8 @@ const root = path.resolve(process.env.MODEL_STATIC_ROOT || path.join(__dirname, 
     assert.equal(saved.providers[1].generation.output_tokens,8192);
     assert.equal(saved.providers[1].generation.max_output_tokens,16384);
     assert.equal(saved.providers[1].generation.token_parameter,'max_completion_tokens');
+    assert.deepEqual(saved.providers[1].generation.reasoning_efforts, {'alpha-pro':'enabled'});
+    assert.equal(await effort.inputValue(), 'enabled');
     await page.locator('.provider-advanced summary').click();
     assert.equal(await page.getByLabel('笔记请求等待（秒）').inputValue(), '900');
     assert.equal(await page.locator('#model-provider-list').getByLabel('API Key',{exact:true}).inputValue(),'');

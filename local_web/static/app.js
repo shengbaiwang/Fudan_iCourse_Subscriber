@@ -3230,6 +3230,7 @@ async function testModelProvider(index, button, resultNode) {
         api_key_env: provider.api_key_env,
         model,
         api_key: apiKey,
+        generation: provider.generation,
       }),
     });
     resultNode.textContent = `连接成功 · ${text(result.model)} · ${result.latency_ms} ms`;
@@ -3355,7 +3356,7 @@ function renderProviderModels(provider, container) {
   heading.textContent = "模型";
   const hint = document.createElement("p");
   hint.className = "meta";
-  hint.textContent = "首项优先调用；失败后按顺序回退。模型 ID 须与服务商提供的一致。";
+  hint.textContent = "优先调用首项，失败后按顺序回退。思考强度按模型保存，请仅选择模型支持的档位。";
   const search = document.createElement("input");
   search.type = "search";
   search.placeholder = "搜索已添加的模型";
@@ -3364,6 +3365,13 @@ function renderProviderModels(provider, container) {
   list.className = "provider-model-list";
   const render = () => {
     list.replaceChildren();
+    let host = "";
+    try { host = new URL(provider.base_url).hostname; } catch {}
+    const mimo = ["api.xiaomimimo.com", "token-plan-cn.xiaomimimo.com"].includes(host);
+    const levels = mimo ? [["", "默认（关闭）"], ["enabled", "开启"], ["none", "关闭"]]
+      : [["", "服务商默认"], ["none", "关闭"], ["minimal", "极低"], ["low", "低"],
+        ["medium", "中"], ["high", "高"], ["xhigh", "极高"], ["max", "最高"]];
+    const efforts = provider.generation.reasoning_efforts;
     provider.models.forEach((model, index) => {
       if (!model.toLowerCase().includes(search.value.trim().toLowerCase())) return;
       const row = document.createElement("div");
@@ -3374,6 +3382,21 @@ function renderProviderModels(provider, container) {
       const priority = document.createElement("span");
       priority.className = "priority";
       priority.textContent = index === 0 ? "首选" : `#${index + 1}`;
+      const effort = document.createElement("label");
+      effort.className = "model-effort";
+      const select = document.createElement("select");
+      select.setAttribute("aria-label", `思考强度 ${model}`);
+      for (const [value, name] of levels) select.add(new Option(name, value));
+      if (efforts[model] && !levels.some(([value]) => value === efforts[model])) {
+        select.add(new Option("请重新选择", efforts[model]));
+      }
+      select.value = efforts[model] || "";
+      select.onchange = () => {
+        if (select.value) efforts[model] = select.value;
+        else delete efforts[model];
+        markModelsDirty();
+      };
+      effort.append("思考强度", select);
       const actions = document.createElement("div");
       actions.className = "provider-controls";
       [-1, 1].forEach(offset => {
@@ -3388,11 +3411,12 @@ function renderProviderModels(provider, container) {
       });
       const remove = createButton("移除", () => {
         provider.models.splice(index, 1);
+        delete efforts[model];
         markModelsDirty(); render(); renderProviderNavigation();
       });
       remove.setAttribute("aria-label", `移除模型 ${model}`);
       actions.append(remove);
-      row.append(priority, label, actions);
+      row.append(priority, label, effort, actions);
       list.append(row);
     });
     if (!list.children.length) {
@@ -3435,6 +3459,7 @@ function renderProviderModels(provider, container) {
   toolbar.append(heading, discover);
   container.append(toolbar, hint, search, list, form);
   render();
+  return render;
 }
 
 function renderModelProviders() {
@@ -3600,7 +3625,8 @@ function renderModelProviders() {
 
     const modelSection = document.createElement("section");
     modelSection.className = "provider-models";
-    renderProviderModels(provider, modelSection);
+    const refreshModels = renderProviderModels(provider, modelSection);
+    baseUrlInput.addEventListener("change", refreshModels);
 
     const testRow = document.createElement("div");
     testRow.className = "provider-test-row";

@@ -30,6 +30,7 @@ class NoteLibrary:
         self.shared = False
         self.shared_deleted = set()
         self.shared_paths = {}
+        self._excerpts = {}
 
     def _personal(self, row):
         return {**row, "kind": "personal", "source_id": row["id"],
@@ -122,6 +123,7 @@ class NoteLibrary:
         terms = query.casefold().split()
         edits = note_edits.entries(self.notebook)
         entries = []
+        excerpts = {}
         for row in rows:
             if self.shared:
                 row['deleted'] = bool(row['deleted'] or row['id'] in self.shared_deleted)
@@ -133,11 +135,22 @@ class NoteLibrary:
             self._location(row, metadata)
             if (starred and not row["starred"]) or (folder is not None and folder != row["folder_id"]):
                 continue
-            haystack = f"{row['title']} {row['body']} {row['source_label']}".casefold()
-            if not all(term in haystack for term in terms):
-                continue
-            row["excerpt"] = _center_snippet(row.pop("body"), terms, radius=60)
+            body = row.pop("body")
+            if terms:
+                haystack = f"{row['title']} {body} {row['source_label']}".casefold()
+                if not all(term in haystack for term in terms):
+                    continue
+                row["excerpt"] = _center_snippet(body, terms, radius=60)
+            else:
+                # Reuse only the short preview, never retain the full source.
+                key = (row["id"], row.get("edit_revision", row.get("revision")))
+                preview = self._excerpts.get(key)
+                if preview is None:
+                    preview = _center_snippet(body, [], radius=60)
+                excerpts[key] = row["excerpt"] = preview
             entries.append(row)
+        if not terms and kind == "all" and folder is None and not starred and not trash:
+            self._excerpts = excerpts
         entries.sort(key=lambda row: (row["starred"], row["updated_at"], row["id"]), reverse=True)
         return {"notes": entries, "folders": metadata["folders"]}
 

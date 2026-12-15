@@ -7,8 +7,11 @@
   };
   function normalize(value = {}) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('生成设置必须是 object');
-    if (Object.keys(value).some(key => !(key in defaults))) throw new Error('存在未知生成设置');
+    if (Object.keys(value).some(key => !Object.hasOwn(defaults,key) && key !== 'reasoning_efforts')) throw new Error('存在未知生成设置');
     const policy = {...defaults, ...value};
+    const efforts = value.reasoning_efforts ?? {};
+    if (typeof efforts !== 'object' || Array.isArray(efforts) || Object.values(efforts).some(v => !['none','minimal','low','medium','high','xhigh','max','enabled'].includes(v))) throw new Error('模型思考强度设置无效');
+    policy.reasoning_efforts = Object.assign(Object.create(null), efforts);
     for (const [key, minimum, maximum] of [
       ['timeout_seconds',1,86400], ['title_timeout_seconds',1,86400],
       ['max_retries',0,10], ['retry_delay_seconds',0,3600], ['retry_max_delay_seconds',0,3600],

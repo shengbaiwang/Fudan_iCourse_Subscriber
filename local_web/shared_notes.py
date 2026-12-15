@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import tempfile
 import threading
+import time
 from urllib.parse import quote, unquote
 from uuid import uuid4
 
@@ -71,6 +72,7 @@ class SharedNotes:
         self.generation = 0
         self.state = None
         self.file_cache = {}
+        self.last_reconciled = None
         self.library.shared = self.enabled
         if self.enabled:
             with self.book.connect() as db, db:
@@ -86,12 +88,14 @@ class SharedNotes:
             return
         def watch():
             while not self.stop.is_set():
+                started = time.monotonic()
                 self.appearance.refresh()
                 try:
                     self.call(lambda: None)
                 except (OSError, ValueError, NoteConflict) as exc:
                     self.error = str(exc)
-                self.stop.wait(2)
+                # Large vaults need breathing room between full scans.
+                self.stop.wait(max(2, min(10, time.monotonic() - started)))
         self.thread = threading.Thread(target=watch, name='shared-notes', daemon=True)
         self.thread.start()
 
@@ -152,6 +156,15 @@ class SharedNotes:
         if not self.enabled:
             return function(*args, **kwargs)
         with self.lock, self.book.lock:
+            # Startup and UI polling can queue behind the same watcher pass.
+            # Reuse its index for reads only. Writes still import external
+            # changes under the interprocess lock before checking revisions.
+            if (function in (self.library.list, self.library.get)
+                    and self.thread and self.thread.is_alive() and not self.error
+                    and self.last_reconciled is not None
+                    and time.monotonic() - self.last_reconciled < 2):
+                return function(*args, **kwargs)
+            self.last_reconciled = None
             try:
                 with self.exclusive():
                     self.reconcile()
@@ -172,6 +185,7 @@ class SharedNotes:
                         finally:
                             self.explicit_root.clear()
                     self.error = ''
+                    self.last_reconciled = time.monotonic()
                     if isinstance(result, dict) and 'body' in result and 'id' in result:
                         if result.get('kind') in {'personal', 'course', 'talk'}:
                             result = {**result, **self.library.get(result['kind'], result['source_id'])}

@@ -9,9 +9,9 @@ import tempfile
 import threading
 from contextlib import closing
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-from src.data.crypto_box import decrypt, derive_new_password, encrypt, is_json_obj, is_sqlite
+from src.data.crypto_box import decrypt, decrypt_stream, derive_new_password, encrypt, is_json_obj, is_sqlite
 from src.data.departments import normalize_department
 from src.data.terms import normalize_term, term_sort_key
 from src.data.sharder import reassemble_database
@@ -135,22 +135,26 @@ class DatabaseManager:
     def close(self) -> None:
         shutil.rmtree(self._temp_dir, ignore_errors=True)
 
-    def unlock_persistent(self, credentials: RuntimeCredentials) -> bool:
+    def unlock_persistent(self, credentials: RuntimeCredentials, *,
+                          progress: Callable[[int], None] | None = None) -> bool:
         """Restore the last encrypted local library for immediate browsing."""
         with self._lock:
             if not self.persistent_db_path.is_file():
                 return False
             password = derive_new_password(credentials.stuid, credentials.uispsw)
-            plaintext = decrypt(self.persistent_db_path.read_bytes(), password)
-            if not is_sqlite(plaintext):
-                raise ValueError("本地加密资料库无法解锁，请重新同步")
             next_db = self._temp_dir / "icourse.restore.db"
-            next_db.write_bytes(plaintext)
             try:
-                os.chmod(next_db, 0o600)
-            except OSError:
-                pass
-            next_db.replace(self.db_path)
+                with self.persistent_db_path.open("rb") as source, next_db.open("w+b") as target:
+                    os.fchmod(target.fileno(), 0o600)
+                    total = max(1, os.fstat(source.fileno()).st_size)
+                    report = (lambda n: progress(n * 100 // total)) if progress else None
+                    decrypt_stream(source, target, password=password, progress=report)
+                    target.seek(0)
+                    if not is_sqlite(target.read(16)):
+                        raise ValueError("本地加密资料库无法解锁，请重新同步")
+                next_db.replace(self.db_path)
+            finally:
+                next_db.unlink(missing_ok=True)
             try:
                 state = json.loads(self.persistent_state_path.read_text("utf-8"))
                 self.commit_sha = str(state.get("commit_sha") or "") or None
