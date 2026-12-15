@@ -1,4 +1,5 @@
 name: Single Run
+run-name: ${{ inputs.comparison_id && format('compare-{0}', inputs.comparison_id) || 'Single Run' }}
 
 on:
   workflow_dispatch:
@@ -32,13 +33,18 @@ on:
         required: false
         default: false
         type: boolean
+      comparison_id:
+        description: "Blind comparison request ID (one existing lecture)"
+        required: false
+        default: ""
+        type: string
       summary_provider:
-        description: "Legacy input (ignored); all tasks follow saved model order"
+        description: "Only for blind comparisons, ignored for regular tasks"
         required: false
         default: ""
         type: string
       summary_model:
-        description: "Legacy input (ignored); all tasks follow saved model order"
+        description: "Only for blind comparisons, ignored for regular tasks"
         required: false
         default: ""
         type: string
@@ -71,12 +77,14 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Install ffmpeg
+        if: inputs.comparison_id == ''
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg
 
 
       - name: Cache ASR models
+        if: inputs.comparison_id == ''
         id: cache-models
         uses: actions/cache@v4
         with:
@@ -86,7 +94,7 @@ jobs:
           key: asr-models-sense-voice-2024-07-17
 
       - name: Download ASR models
-        if: steps.cache-models.outputs.cache-hit != 'true'
+        if: inputs.comparison_id == '' && steps.cache-models.outputs.cache-hit != 'true'
         run: |
           wget -q https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2
           tar xf sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2
@@ -94,6 +102,7 @@ jobs:
           wget -q https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx
 
       - name: Cache RapidOCR models
+        if: inputs.comparison_id == ''
         uses: actions/cache@v4
         with:
           path: ~/.cache/rapidocr
@@ -193,12 +202,17 @@ jobs:
           VIDEO_RECHECK_NOW: '1'
           RESUMMARIZE_SUB_IDS: ${{ inputs.resummarize_sub_ids }}
           BACKFILL_TITLES: ${{ inputs.backfill_titles }}
+          COMPARISON_ID: ${{ inputs.comparison_id }}
+          COMPARISON_PROVIDER: ${{ inputs.summary_provider }}
+          COMPARISON_MODEL: ${{ inputs.summary_model }}
           # The short-lived launcher selects only validated model-secret
           # names and removes this full JSON before starting main.py.
           SECRETS_CONTEXT: ${{ toJSON(secrets) }}
           MODEL_PROVIDERS_JSON: ${{ vars.MODEL_PROVIDERS_JSON }}
         run: |
-          if [ "$BACKFILL_TITLES" = "true" ]; then
+          if [ -n "$COMPARISON_ID" ]; then
+            python scripts/provider_env.py -- python -u -m scripts.compare_lecture
+          elif [ "$BACKFILL_TITLES" = "true" ]; then
             python scripts/provider_env.py -- python -u scripts/generate_titles.py
           elif [ -n "$RESUMMARIZE_SUB_IDS" ]; then
             python scripts/provider_env.py -- python -u scripts/resummarize.py
@@ -211,7 +225,7 @@ jobs:
           fi
 
       - name: Deploy database to data branch
-        if: always()
+        if: always() && (inputs.comparison_id == '' || success())
         env:
           STUID: ${{ secrets.STUID }}
           UISPSW: ${{ secrets.UISPSW }}
