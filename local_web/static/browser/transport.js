@@ -7,6 +7,7 @@
   let ready = false;
   let commitSha = null;
   let syncing = null;
+  let syncFailed = false;
   const encryptedCache = new Map();
   function readJSON(key, fallback) {
     try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch (_) { return fallback; }
@@ -81,14 +82,33 @@
         throw new Error(error.message || '解密失败，请检查学号、UIS 密码及旧版密钥字段');
       }
     })();
-    try { return await syncing; } finally { syncing = null; }
+    try {
+      const result = await syncing;
+      syncFailed = false;
+      return result;
+    } catch (error) {
+      syncFailed = true;
+      throw error;
+    } finally { syncing = null; }
   }
   function status() {
     const counts = ready ? query(`SELECT COUNT(*) AS lectures,
-      SUM(summary IS NOT NULL) AS ready, SUM(error_stage IS NOT NULL AND error_stage != 'no_video') AS failed FROM lectures`)[0] : null;
+      MAX(CASE WHEN TRIM(summary, char(9)||char(10)||char(13)||' ') != '' THEN processed_at END) AS latest_note_at,
+      COUNT(CASE WHEN TRIM(summary, char(9)||char(10)||char(13)||' ') != '' THEN 1 END) AS ready,
+      SUM(error_stage IS NOT NULL AND error_stage != 'no_video') AS failed FROM lectures`)[0] : null;
+    let check = null;
+    if (ready) {
+      try {
+        const state = JSON.parse(db.getMeta('subscription_check_round') || 'null');
+        if (state?.completed != null) {
+          const {run_id, round, used, completed, failed, waiting, remaining, updated_at, final, resume} = state;
+          check = {run_id, round, used, completed, failed, waiting, remaining, updated_at, final, resume};
+        }
+      } catch (_) { /* Progress is optional on older snapshots. */ }
+    }
     return {configured: !!credentials, repository, keychain_available: false, database_ready: ready,
-      database: ready ? {...counts, courses: db.getCourses().length, commit_sha: commitSha} : null,
-      update: {state: syncing ? 'checking' : ready ? 'current' : 'idle'}};
+      database: ready ? {...counts, courses: db.getCourses().length, commit_sha: commitSha, subscription_check:check} : null,
+      update: {state: syncing ? 'checking' : syncFailed ? 'failed' : ready ? 'current' : 'idle'}};
   }
   function subscriptions() {
     const saved = readPreference('subscriptions', null);
@@ -258,12 +278,22 @@
   async function startRun(payload) {
     if (payload.target !== 'github') throw new Error('请在本地控制台启动本机任务');
     const kind = payload.kind;
-    if (!['process','rerun','titles'].includes(kind) || !['oldest','newest','api'].includes(payload.lecture_order)) throw new Error('运行选项无效');
+    const subscription = kind === 'subscription';
+    if (subscription) {
+      if (payload.course_ids?.length || payload.sub_ids?.length || payload.priority_course_ids?.length) throw new Error('云端订阅检查只读取已保存的订阅');
+      const checks = await gh('/actions/workflows/check.yml/runs?branch=main&per_page=30');
+      const active = checks.workflow_runs.find(row => !row.conclusion && ['in_progress','queued','pending','requested','waiting'].includes(row.status));
+      if (active) return {ok:true,target:'github',existing_run_id:active.id};
+    } else if (!['process','rerun','titles'].includes(kind) || !['oldest','newest','api'].includes(payload.lecture_order)) throw new Error('运行选项无效');
     const priority = ids(payload.priority_course_ids), rank = new Map(priority.map((id, i) => [id, i]));
     const courseIds = ids(payload.course_ids).sort((a,b) => (rank.get(a) ?? rank.size) - (rank.get(b) ?? rank.size));
     if (courseIds.some(id => id.length > 100 || /[,\s]/.test(id))) throw new Error('课程 ID 格式不正确');
     const config = await providers();
     if (!config.providers.some(row => row.enabled && row.api_key_configured)) throw new Error('请先保存已启用模型的 GitHub Key');
+    if (subscription) {
+      await dispatch('check.yml', {inputs:{}});
+      return {ok:true,target:'github'};
+    }
     const inputs = {course_ids:courseIds.join(','),lecture_order:payload.lecture_order,
       use_official_transcript:String(!!payload.use_official_transcript)};
     let count = courseIds.length;

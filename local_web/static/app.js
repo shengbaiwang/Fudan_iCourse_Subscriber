@@ -388,6 +388,7 @@ async function refreshStatus() {
     $("#note-count").textContent = "正在读取笔记…";
   }
   renderStats(statusState.database);
+  renderRunLibraryStatus();
   $("#stats").classList.toggle("hidden", !statusState.database_ready);
   if (workspaceOpen && !statusState.configured && !isPages) {
     const list = $("#course-list");
@@ -5180,7 +5181,7 @@ const runLectureErrors = new Map();
 const runManualCourses = new Map();
 const runCourseNodes = new Map();
 const runTaskNodes = new Map();
-const runKindLabels = {process: "处理新课次", rerun: "重新生成笔记", titles: "补齐笔记标题"};
+const runKindLabels = {subscription: "更新订阅课程", process: "处理新课次", rerun: "重新生成笔记", titles: "补齐笔记标题"};
 const activeRunStatuses = new Set(["queued", "in_progress", "requested", "waiting", "pending"]);
 let runPriorityIds = [];
 let runPreferencesLoaded = false;
@@ -5235,6 +5236,7 @@ function resetRunView() {
   $("#run-priority-status").textContent = "";
   $("#rerun-course-list").replaceChildren();
   $("#run-history-list").replaceChildren();
+  $("#run-library-status").textContent = "";
   runFeedback("update", "");
   runFeedback("draft", "");
   runFeedback("history", "");
@@ -5736,11 +5738,20 @@ async function submitUnifiedRun(area) {
     }
     if (epoch !== runViewEpoch) return;
     const started = Date.now();
-    const result = await api("/api/local/runs", {method: "POST", body: JSON.stringify({target, ...payload})});
+    const subscription = area === "update" && target === "github";
+    if (subscription && pendingCloudRuns.some(row => row.kind === "subscription" &&
+        started - Date.parse(row.created_at) < 120000)) {
+      runFeedback(area, "已提交订阅检查，正在等待 GitHub 返回记录。");
+      return;
+    }
+    const request = subscription ? {target, kind: "subscription"} : {target, ...payload};
+    const result = await api("/api/local/runs", {method: "POST", body: JSON.stringify(request)});
     if (epoch !== runViewEpoch) return;
-    if (target === "github") {
+    if (result.existing_run_id) {
+      runFeedback(area, "已有订阅检查在运行或排队，本次没有重复提交。");
+    } else if (target === "github") {
       pendingCloudRuns.push({id: String(started), created_at: new Date(started).toISOString(),
-        kind: payload.kind, known: new Set(cloudRunRows.map(row => String(row.id)))});
+        kind: request.kind, known: new Set(cloudRunRows.map(row => String(row.id)))});
     } else if (result.job) {
       localRunRows = [result.job, ...localRunRows.filter(row => row.id !== result.job.id)];
       if (area === "draft") $("#run-api-key").value = "";
@@ -5846,6 +5857,23 @@ async function stopLocalRun(id, button) {
   }
 }
 
+function runTime(value) {
+  if (!Number.isFinite(Date.parse(value))) return "";
+  return new Date(value).toLocaleString("zh-CN", {
+    month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
+  });
+}
+
+function renderRunLibraryStatus() {
+  const db = statusState?.database, parts = [];
+  if (db?.latest_note_at) parts.push(`资料库最新课程笔记 ${runTime(db.latest_note_at)}`);
+  if (statusState?.update?.state === "failed") parts.push("同步失败，显示上次资料，稍后自动重试");
+  else if (statusState?.update?.state === "checking") parts.push("正在同步资料");
+  else if (statusState?.update?.last_checked_at) parts.push(`上次检查 ${runTime(statusState.update.last_checked_at)}`);
+  setTaskText($("#run-library-status"), parts.join(" · "));
+  if (activeView === "run" && cloudRunRows.length) renderRunHistory();
+}
+
 function updateRunTask(task, source, row) {
   const local = source === "local", pending = source === "submitted";
   const status = pending ? "submitted" : row.conclusion || row.status;
@@ -5856,14 +5884,31 @@ function updateRunTask(task, source, row) {
   const timestamp = Date.parse(row.created_at);
   task.time.hidden = !Number.isFinite(timestamp);
   if (Number.isFinite(timestamp)) {
-    setTaskText(task.time, new Date(timestamp).toLocaleString("zh-CN", {
-      month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
-    }));
+    setTaskText(task.time, runTime(row.created_at));
   }
   const label = (local ? localRunStatusLabels[status] : null) || RUN_STATUS_LABELS[status] || status;
   setTaskText(task.status, pending ? "已提交" : label);
   task.status.className = `run-task-state status-${status}`;
   task.activity.hidden = !local || !activeRunStatuses.has(status);
+  const check = statusState?.database?.subscription_check;
+  if (source === "cloud" && row.name === "iCourse Check") {
+    const waiting = status === "pending" && cloudRunRows.some(other =>
+      other.name === row.name && other.status === "in_progress" && !other.conclusion);
+    if (waiting) setTaskText(task.status, "等待上一批结束");
+    if (String(check?.run_id) === String(row.id)) {
+      task.activity.hidden = false;
+      task.progress.setAttribute("aria-label", "本轮已处理课次");
+      const done = check.completed + check.failed;
+      task.progress.max = Math.max(1, done + check.remaining);
+      task.progress.value = done;
+      const parts = [`第 ${check.round} 轮`, `生成 ${check.completed} 篇`];
+      if (check.waiting) parts.push(`${check.waiting} 节等材料`);
+      if (check.failed > check.waiting) parts.push(`${check.failed - check.waiting} 节待重试`);
+      parts.push(`队列剩余 ${check.remaining} 节`, `进度保存于 ${runTime(check.updated_at)}`);
+      if (check.final && check.remaining && !check.resume) parts.push("留待下次检查");
+      setTaskText(task.current, parts.join(" · "));
+    }
+  }
   if (local) {
     const finished = row.completed || 0, failed = row.failed || 0;
     task.progress.max = row.total || 1;
@@ -5913,14 +5958,15 @@ function renderRunHistory() {
 
 function reconcileSubmittedRuns() {
   // The dispatch endpoint returns no run ID. Match only an unambiguous new
-  // Single Run in the immediate dispatch window. Other runs keep their own rows.
+  // workflow of the requested kind. Scheduled checks keep their own rows.
   const cutoff = Date.now() - 120000;
   const claimed = new Set();
   pendingCloudRuns = pendingCloudRuns.filter(pending => {
     const started = Date.parse(pending.created_at);
     const candidates = cloudRunRows.filter(row => {
       const id = String(row.id), time = Date.parse(row.created_at);
-      return !pending.known.has(id) && !claimed.has(id) && row.name === "Single Run" &&
+      const expected = pending.kind === "subscription" ? "iCourse Check" : "Single Run";
+      return !pending.known.has(id) && !claimed.has(id) && row.name === expected &&
         row.event === "workflow_dispatch" && time >= Math.floor(started / 1000) * 1000 && time <= started + 120000;
     });
     if (candidates.length === 1) {
@@ -5999,8 +6045,8 @@ async function pollRunUpdates(force = false) {
     await refreshStatus();
     if (checkCloud) {
       lastCloudCheck = Date.now();
-      await api("/api/local/sync", {method: "POST", body: "{}"});
-      await refreshStatus();
+      try { await api("/api/local/sync", {method: "POST", body: "{}"}); }
+      finally { await refreshStatus(); }
     }
   } catch (_) {
     // The next poll retries note synchronization. Task reads report separately.
@@ -6016,7 +6062,11 @@ $("#run-course-query").oninput = renderRerunView;
 $("#run-clear-selection").onclick = clearRunSelection;
 $("#run-button").onclick = () => submitUnifiedRun("update");
 $("#rerun-page-submit").onclick = () => submitUnifiedRun("draft");
-$("#refresh-runs-button").onclick = () => statusState?.configured ? refreshRunHistory() : loadRunView();
+$("#refresh-runs-button").onclick = () => {
+  if (!statusState?.configured) return loadRunView();
+  void refreshRunHistory();
+  void pollRunUpdates(true);
+};
 
 $("#run-add-ids").onsubmit = event => {
   event.preventDefault();

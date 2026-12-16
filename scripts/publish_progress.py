@@ -98,7 +98,7 @@ def publish_database(db_path: str, *, client=None, password=None, branch="data")
                 else:
                     client._json(f"{repo_path}/git/refs", method="POST",
                                  payload={"ref": f"refs/heads/{branch}", "sha": new_commit["sha"]})
-                print("[Progress] 新笔记已发布。", flush=True)
+                print("[Progress] 加密进度已发布。", flush=True)
                 return new_commit["sha"]
             except GitHubAPIError as exc:
                 if exc.status not in (409, 422) or attempt == 2:

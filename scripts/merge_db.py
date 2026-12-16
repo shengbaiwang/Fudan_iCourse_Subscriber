@@ -97,8 +97,8 @@ def merge(local_path: str, remote_path: str):
     try:
         with conn:
             has_meta = conn.execute("SELECT 1 FROM local.sqlite_master WHERE type='table' AND name='meta'").fetchone()
-            # Only the final publish of the owning serialized check may
-            # transfer its queue. A manual job may hold a stale snapshot.
+            # Only the owning serialized check may transfer progress. Interim
+            # checkpoints never authorize a continuation (resume=false).
             if has_meta and os.environ.get("PUBLISH_CHECK_ROUND"):
                 row = conn.execute("SELECT value FROM local.meta WHERE key=?", (CHECK_META,)).fetchone()
                 if row:

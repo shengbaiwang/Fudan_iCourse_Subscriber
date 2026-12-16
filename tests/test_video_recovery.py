@@ -300,3 +300,48 @@ def test_checks_ignore_legacy_waiting_times(db, monkeypatch, manual):
     value.get_course_detail.return_value = {'title':'课程','teacher':'老师','lectures':[
         {'sub_id':'10','sub_title':'第一课','date':'2026-09-11','has_playback':True}]}
     assert [row[2]['sub_id'] for row in main._enumerate_lectures(value, db, Mock(), force_video_recheck=manual)] == ['10']
+
+
+@pytest.mark.parametrize('audio', ['silent', 'no_stream'])
+@pytest.mark.parametrize('official', [False, True])
+def test_missing_audio_never_finishes_without_a_note(db, monkeypatch, audio, official):
+    from src.pipeline.lecture_runner import NoAudioStreamError
+    monkeypatch.setattr(config, 'USE_OFFICIAL_TRANSCRIPT', False)
+    value = make_runner(db, None, full_segments() if official else [])
+    value._transcriber = Mock()
+    value._summarizer = Mock()
+    value._summarizer.summarize.return_value = ('# 标题\n\n笔记', 'test')
+    value._ppt = Mock()
+    if audio == 'silent':
+        value._transcriber.transcribe_tail.return_value = ('  ', [])
+    else:
+        value._transcriber.transcribe_tail.side_effect = NoAudioStreamError('无声轨')
+    value.run('1', '课', {'sub_id': '10'})
+    row = db.get_lecture('10')
+    if official:
+        assert row['summary'] == '笔记' and row['processed_at']
+        assert row['transcript_source'] == 'official'
+    else:
+        assert not row['summary'] and not row['processed_at'] and row['error_stage'] == 'no_video'
+        assert db.get_unprocessed_lectures('1')
+        value._summarizer.summarize.assert_not_called()
+
+
+@pytest.mark.parametrize("blank", [None, "", " \n\t"])
+def test_old_empty_completion_reopens_and_stale_merge_cannot_restore_it(db, tmp_path, blank):
+    remote = tmp_path / 'remote.db'
+    db.mark_processed('10')
+    with db.conn:
+        db.conn.execute("UPDATE lectures SET summary=? WHERE sub_id='10'", (blank,))
+    db.insert_lecture('11', '1', '第二讲', '2026-09-12')
+    db.update_summary('11', '已完成', 'test')
+    db.mark_processed('11')
+    merge(db.db_path, str(remote))
+    reopened = Database(str(remote))
+    try:
+        assert reopened.get_processed_sub_ids('1') == {'11'}
+        assert reopened.get_lecture('10')['summary'] is None
+        assert [row['sub_id'] for row in reopened.get_unprocessed_lectures('1')] == ['10']
+        assert reopened.get_lecture('11')['summary'] == '已完成'
+    finally:
+        reopened.conn.close()

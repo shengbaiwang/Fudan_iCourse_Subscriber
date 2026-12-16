@@ -250,7 +250,7 @@ final class SeaApplication: NSObject, NSApplicationDelegate, WKNavigationDelegat
     @objc private func search() { js("showView('search');document.getElementById('search').focus()") }
     @objc private func reading() { js("if(document.body.dataset.view==='notes')document.getElementById('note-mode').click()") }
     @objc private func theme() { js("document.getElementById('theme-toggle').click()") }
-    @objc private func about() { NSApp.orderFrontStandardAboutPanel(options:[.applicationName:applicationName,.applicationVersion:Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "1.0.6",.credits:NSAttributedString(string:"一座属于自己的知识库。")]) }
+    @objc private func about() { NSApp.orderFrontStandardAboutPanel(options:[.applicationName:applicationName,.applicationVersion:Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "1.0.8",.credits:NSAttributedString(string:"一座属于自己的知识库。")]) }
     @objc private func reloadDevelopment() {
         guard development != nil, baseURL != nil, !quitting else { return }
         web.callAsyncJavaScript("if(window.SeaNotebook) await window.SeaNotebook.flush(); if(window.SeaTalkUploads) await window.SeaTalkUploads.flush(); return true;",arguments:[:],in:nil,in:.page) { [weak self] result in

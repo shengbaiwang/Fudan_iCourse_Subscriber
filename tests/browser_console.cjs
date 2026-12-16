@@ -33,6 +33,9 @@ if (!sqlDir) throw new Error('Set SQLJS_DIR to a directory containing sql-wasm.j
   catalogInsert.run(['field-id','2026-秋','另一课程','独特教师','独特学院']);
   catalogInsert.free();
   database.run("INSERT INTO meta VALUES ('subscribed_course_ids','1')");
+  const checkProgress = {run_id:'43',round:2,completed:47,failed:53,waiting:50,remaining:522,
+    updated_at:'2026-12-16T14:07:29Z',pending:[['private','private']]};
+  database.run("INSERT INTO meta VALUES ('subscription_check_round',?)", [JSON.stringify(checkProgress)]);
   database.run("INSERT INTO lectures(sub_id,course_id,sub_title,summary,transcript,processed_at,summary_model) VALUES ('10','1','2026-03-09第11-12节', '# 导论\n\n**理论**与实践。<script>window.pwned=1</script>','专属转录关键词','2026-09-08','test/model-a'), ('11','1','2026-03-09第6-8节','第二篇笔记','第二份转录','2026-09-07','test/model-b')");
   database.run("INSERT INTO lectures(sub_id,course_id,sub_title,error_stage) VALUES ('12','1','2026-03-10第1-2节','no_video')");
   database.run("UPDATE lectures SET error_msg='no playable video URL', error_count=78, retry_after=2000000000 WHERE sub_id='12'");
@@ -114,6 +117,7 @@ if (!sqlDir) throw new Error('Set SQLJS_DIR to a directory containing sql-wasm.j
           ...(!missingShard ? [{type:'blob',path:'data/shards/test.db.gz.enc',sha:liveShard?'shardLive':'shard'}] : []),
         ]});
         if (p.startsWith('/git/blobs/')) return route.fulfill({body:blobs[p.split('/').at(-1)],contentType:'application/octet-stream'});
+        if (p==='/actions/workflows/check.yml/runs') return json({workflow_runs:[blockedRun, latestCloudRun].filter(Boolean)});
         if (p==='/actions/runs') return workflowReadFails
           ? route.fulfill({status:503,json:{message:'Synthetic refresh failure'}})
           : json({workflow_runs:[blockedRun, latestCloudRun].filter(Boolean)});
@@ -129,13 +133,18 @@ if (!sqlDir) throw new Error('Set SQLJS_DIR to a directory containing sql-wasm.j
       }
       if (url.origin===origin && url.pathname.startsWith('/api/local/')) {
         const p=url.pathname.slice('/api/local'.length);
-        if (p==='/status') return json({configured:true,keychain_available:false,database_ready:true,repository:{owner:'alice',repo:'fork',branch:'data'},database:{courses:2,lectures:3,ready:2,failed:0,commit_sha:'fixture',revision:localRevision},update:{state:'current'}});
+        if (p==='/status') return json({configured:true,keychain_available:false,database_ready:true,repository:{owner:'alice',repo:'fork',branch:'data'},database:{courses:2,lectures:3,ready:2,failed:0,commit_sha:'fixture',revision:localRevision,latest_note_at:'2026-09-08',subscription_check:checkProgress},update:{state:'current'}});
         if (p==='/sync') return json({unchanged:true});
         if (p==='/run-capabilities') return json({local:true,github:true,process_ready:true,summary_ready:true});
         if (p==='/run-preferences') {if(request.method()==='PUT') preferences=request.postDataJSON();return json(preferences);}
         if (p==='/runs') {
           if (request.method()==='POST') {
             const payload=request.postDataJSON();runRequests.push(payload);
+            if (payload.kind==='subscription') {
+              if (latestCloudRun) return json({ok:true,target:'github',existing_run_id:latestCloudRun.id});
+              dispatches.push({path:'/actions/workflows/check.yml/dispatches',body:{inputs:{}}});
+              return json({ok:true,target:'github'});
+            }
             if(payload.target==='github') dispatches.push({path:p,body:{inputs:{course_ids:payload.course_ids.join(','),lecture_order:payload.lecture_order}}});
             else localJobs=[{id:'local-job',kind:payload.kind,status:'in_progress',total:2,completed:1,failed:0,current:'合成处理中',logs:['合成日志']}];
             return json({ok:true,target:payload.target,job:localJobs[0]});
@@ -255,12 +264,13 @@ if (!sqlDir) throw new Error('Set SQLJS_DIR to a directory containing sql-wasm.j
       await history.getByText('已提交',{exact:true}).waitFor();
       await page.locator('#run-history-feedback').getByRole('button',{name:'重试'}).waitFor();
       assert.equal(dispatches.length, beforeUpdate + 1);
-      assert.equal(dispatches.at(-1).body.inputs.course_ids,'4,1');
-      assert.equal(dispatches.at(-1).body.inputs.lecture_order,'oldest');
+      assert.equal(dispatches.at(-1).path,'/actions/workflows/check.yml/dispatches');
+      assert.deepEqual(dispatches.at(-1).body.inputs,{});
+      if (mode==='local') assert.deepEqual(runRequests.at(-1),{target:'github',kind:'subscription'});
       assert.equal(await page.evaluate(()=>rerunSelectedCourseIds.has('catalog-206')),true);
       assert.equal(await blockedTask.locator('details').evaluate(node=>node.open),true);
       await page.evaluate(() => { api = window.originalRunApi; });
-      latestCloudRun = {id:43,name:'Single Run',status:'queued',event:'workflow_dispatch',
+      latestCloudRun = {id:43,name:'iCourse Check',status:'in_progress',event:'workflow_dispatch',
         created_at:new Date().toISOString(),html_url:'https://github.com/alice/fork/actions/runs/43'};
       workflowReadFails = false;
       await page.locator('#refresh-runs-button').click();
@@ -268,6 +278,12 @@ if (!sqlDir) throw new Error('Set SQLJS_DIR to a directory containing sql-wasm.j
       assert.equal(await history.getByText('已提交',{exact:true}).count(),0);
       assert.equal(await history.locator('article').first().getAttribute('data-task-key'),'cloud:43');
       assert.equal(await page.locator('#run-update-feedback').innerText(),'');
+      assert.match(await page.locator('#run-library-status').innerText(),/最新课程笔记/);
+      assert.match(await history.innerText(),/第 2 轮.*生成 47 篇.*50 节等材料.*3 节待重试.*剩余 522 节/);
+      await page.locator('#run-button').click();
+      await page.locator('#run-update-feedback').getByText('没有重复提交',{exact:false}).waitFor();
+      assert.equal(dispatches.length,beforeUpdate+1);
+      assert.equal(await history.getByText('已提交',{exact:true}).count(),0);
       latestCloudRun = null;
 
       const beforeRejected = dispatches.length;
@@ -1170,8 +1186,11 @@ if (!sqlDir) throw new Error('Set SQLJS_DIR to a directory containing sql-wasm.j
           if (!state.courses[0].auto_check_stopped) throw new Error('complete ended course should stop');
           db.queryAll("UPDATE lectures SET summary=NULL WHERE sub_id='12'");
           if ((await api('/api/local/subscriptions')).courses[0].auto_check_stopped) throw new Error('deferred missing note should keep checking');
-          db.queryAll("UPDATE lectures SET summary=' \n' WHERE sub_id='12'");
+          const countBefore = (await api('/api/local/status')).database.ready;
+          db.queryAll("UPDATE lectures SET summary=' \n',processed_at='2099-01-01' WHERE sub_id='12'");
           if ((await api('/api/local/subscriptions')).courses[0].auto_check_stopped) throw new Error('blank note should keep checking');
+          const stats = (await api('/api/local/status')).database;
+          if (stats.ready !== countBefore || stats.latest_note_at === '2099-01-01') throw new Error('blank note counted as ready');
           db.queryAll("UPDATE lectures SET summary='完整笔记' WHERE sub_id='12'");
           db.queryAll("UPDATE all_courses SET term='2026-20271' WHERE course_id='1'");
           if ((await api('/api/local/subscriptions')).courses[0].auto_check_stopped) throw new Error('new term should keep checking');

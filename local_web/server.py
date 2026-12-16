@@ -3,10 +3,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import atexit
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 import ipaddress
 import threading
+import time
 import webbrowser
 import json
 import os
@@ -175,7 +176,7 @@ class SummaryBatchRerunRequest(SummaryRerunRequest):
 
 class RunRequest(BaseModel):
     target: Literal["local", "github"] = "github"
-    kind: Literal["process", "rerun", "titles"] = "process"
+    kind: Literal["process", "rerun", "titles", "subscription"] = "process"
     course_ids: list[str] = Field(default_factory=list, max_length=500)
     sub_ids: list[str] = Field(default_factory=list)
     priority_course_ids: list[str] = Field(default_factory=list, max_length=500)
@@ -268,6 +269,9 @@ class NoteFlagRequest(BaseModel):
     value: StrictBool
 
 
+DESKTOP_SYNC_INTERVAL = 120
+
+
 def create_app(
     state: RuntimeState | None = None,
     database: DatabaseManager | None = None,
@@ -309,15 +313,33 @@ def create_app(
         finally:
             ready.set()
 
+    async def refresh_hidden_desktop():
+        # WebKit suspends JS timers while the window is hidden. Keep the
+        # course mirror feeding the shared vault even without any HTTP polls.
+        if deferred:
+            await ready.wait()
+        while True:
+            elapsed = time.monotonic() - last_course_check
+            if elapsed < DESKTOP_SYNC_INTERVAL:
+                await asyncio.sleep(DESKTOP_SYNC_INTERVAL - elapsed)
+                continue
+            schedule_auto_update()
+            await asyncio.sleep(DESKTOP_SYNC_INTERVAL)
+
     @asynccontextmanager
     async def lifespan(_app):
         cloud.start()
         restore = asyncio.create_task(restore_desktop()) if deferred else None
         if not deferred:
             shared_notes.start()
+        refresh = asyncio.create_task(refresh_hidden_desktop()) if startup_progress else None
         try:
             yield
         finally:
+            if refresh:
+                refresh.cancel()
+                with suppress(asyncio.CancelledError):
+                    await refresh
             if restore:
                 await restore
             shared_notes.close()
@@ -367,6 +389,7 @@ def create_app(
         startup_progress("prepare")
     auto_update_lock = threading.Lock()
     auto_update_running = False
+    last_course_check = time.monotonic()
 
     @app.middleware("http")
     async def security_headers(request, call_next):
@@ -567,7 +590,7 @@ def create_app(
         settings = runtime.settings
 
         def worker() -> None:
-            nonlocal auto_update_running
+            nonlocal auto_update_running, last_course_check
             try:
                 github = GitHubClient(settings.owner, settings.repo, credentials.token)
                 result = db.sync(github, settings.branch, credentials)
@@ -575,10 +598,11 @@ def create_app(
                 runtime.commit_sha = db.commit_sha
                 runtime.last_sync_error = None
                 runtime.auto_update_state = "current" if result.get("unchanged") else "updated"
-            except (GitHubAPIError, ValueError, OSError) as exc:
+            except (GitHubAPIError, ValueError, OSError, sqlite3.Error) as exc:
                 runtime.last_sync_error = str(exc)
                 runtime.auto_update_state = "failed"
             finally:
+                last_course_check = time.monotonic()
                 runtime.last_auto_update_at = datetime.now(timezone.utc).isoformat()
                 with auto_update_lock:
                     auto_update_running = False
@@ -813,9 +837,11 @@ def create_app(
 
     @app.post("/api/local/sync")
     async def sync_database() -> dict[str, Any]:
+        nonlocal last_course_check
         credentials = runtime.credentials
         if not credentials:
             raise HTTPException(status_code=409, detail="请先配置本地控制台")
+        last_course_check = time.monotonic()
         try:
             result = await run_in_threadpool(
                 db.sync,
@@ -827,11 +853,14 @@ def create_app(
             runtime.commit_sha = db.commit_sha
             runtime.last_sync_error = None
             runtime.auto_update_state = "current" if result.get("unchanged") else "updated"
-            runtime.last_auto_update_at = datetime.now(timezone.utc).isoformat()
             return result
-        except (GitHubAPIError, ValueError, OSError) as exc:
+        except (GitHubAPIError, ValueError, OSError, sqlite3.Error) as exc:
             runtime.last_sync_error = str(exc)
+            runtime.auto_update_state = "failed"
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+        finally:
+            last_course_check = time.monotonic()
+            runtime.last_auto_update_at = datetime.now(timezone.utc).isoformat()
 
     @app.get("/api/local/database")
     async def download_database():
@@ -1286,6 +1315,13 @@ def create_app(
     async def start_run(payload: RunRequest):
         gh = client()
         try:
+            subscription = payload.kind == "subscription"
+            if subscription:
+                if payload.target != "github" or payload.course_ids or payload.sub_ids or payload.priority_course_ids:
+                    raise ValueError("云端订阅检查只读取已保存的订阅")
+                active = await run_in_threadpool(gh.active_subscription_run)
+                if active:
+                    return {"ok": True, "target": "github", "existing_run_id": active["id"]}
             courses = ordered_ids(payload.course_ids)
             selected = ordered_ids(payload.sub_ids)
             priority = ordered_ids(payload.priority_course_ids)
@@ -1307,7 +1343,7 @@ def create_app(
                 selected = [str(row["sub_id"]) for row in rows]
                 if not selected:
                     raise ValueError("重新生成笔记需选择至少一个有转录的课次")
-            elif not courses:
+            elif not courses and not subscription:
                 raise ValueError("请选择课程，或输入要运行的课程 ID")
             try:
                 raw = await run_in_threadpool(gh.repository_variable, "MODEL_PROVIDERS_JSON")
@@ -1320,6 +1356,9 @@ def create_app(
                 secrets = await run_in_threadpool(gh.repository_secret_names)
                 if not any(p["enabled"] and p["api_key_env"] in secrets for p in document["providers"]):
                     raise ValueError("请先在模型与 API 中保存已启用模型的 GitHub Key")
+                if subscription:
+                    await run_in_threadpool(gh.dispatch_workflow, "check.yml", ref="main", inputs={})
+                    return {"ok": True, "target": "github"}
                 inputs = {"course_ids": ",".join(courses), "lecture_order": payload.lecture_order,
                           "use_official_transcript": str(payload.use_official_transcript).lower()}
                 if payload.kind == "rerun":

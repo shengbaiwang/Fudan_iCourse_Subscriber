@@ -72,8 +72,9 @@ def run_lecture_process(payload, timeout, *, command=None):
                 signal.signal(signal.SIGTERM, previous)
 
 
-def drive_lectures(client, db, reporter, lectures, check_session, *, local=False, deadline=None):
-    from src.runtime.progress import emit, note_saved
+def drive_lectures(client, db, reporter, lectures, check_session, *, local=False, deadline=None,
+                   checkpoint=None):
+    from src.runtime.progress import emit, note_saved, publish_checkpoint
 
     timeout = lecture_timeout()
     emit("queue", total=len(lectures))
@@ -109,15 +110,19 @@ def drive_lectures(client, db, reporter, lectures, check_session, *, local=False
             db.update_error(sub_id, "process_timeout", f"课次工作进程启动失败（{type(exc).__name__}），稍后自动重试")
             reporter.info(f"    [RETRY] {sub_id}：{type(exc).__name__}")
         row = db.get_lecture(sub_id) or {}
-        if row.get("summary"):
+        if (row.get("summary") or "").strip():
             # Notes commit before optional title/cleanup work. A timeout in
             # those steps must not lose or hide an already generated note.
             db.mark_processed(sub_id)
             db.clear_error(sub_id)
-            note_saved(db, sub_id)
             completed += 1
+            if checkpoint:
+                checkpoint(lectures, completed, failed, row)
+            note_saved(db, sub_id)
         else:
             emit("failed", sub_id=sub_id)
             failed += 1
+            if checkpoint and checkpoint(lectures, completed, failed, row):
+                publish_checkpoint(db)
     reporter.info(f"本次课次处理：生成 {completed} 节笔记，{failed} 节待重试或等待材料。")
     return completed, failed

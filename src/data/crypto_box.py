@@ -122,40 +122,47 @@ def decrypt(blob: bytes, password: str,
     return unpad(cipher.decrypt(ct), AES.block_size)
 
 
-def encrypt_stream(source: BinaryIO, destination: BinaryIO, *, password: str) -> None:
-    """Write the same v2 format without allocating several copies of the library."""
+def encrypt_stream(source: BinaryIO, destination: BinaryIO, *, password: str) -> str:
+    """Write v2 and return a fingerprint of this exact encrypted snapshot."""
     salt = os.urandom(SALT_SIZE)
     key, iv = _derive_key_iv(password, salt, NEW_ITERATIONS)
     cipher = AES.new(key, AES.MODE_CBC, iv)
-    destination.write(MAGIC + salt)
+    header = MAGIC + salt
+    digest = hashlib.sha256(header)
+    destination.write(header)
     while True:
         block = source.read(1024 * 1024)
-        if len(block) < 1024 * 1024:
-            destination.write(cipher.encrypt(pad(block, AES.block_size)))
-            return
-        destination.write(cipher.encrypt(block))
+        last = len(block) < 1024 * 1024
+        encrypted = cipher.encrypt(pad(block, AES.block_size) if last else block)
+        digest.update(encrypted)
+        destination.write(encrypted)
+        if last:
+            return digest.hexdigest()
 
 
 def decrypt_stream(source: BinaryIO, destination: BinaryIO, *,
-                   password: str, progress: Callable[[int], None] | None = None) -> None:
-    """Restore a v2 envelope to a private staging file. Discard it on any error."""
+                   password: str, progress: Callable[[int], None] | None = None) -> str:
+    """Fingerprint the open stream, even if its path is replaced during restore."""
     header = source.read(len(MAGIC) + SALT_SIZE)
     if len(header) != len(MAGIC) + SALT_SIZE or not header.startswith(MAGIC):
         raise ValueError("invalid encrypted library header")
     key, iv = _derive_key_iv(password, header[len(MAGIC):], NEW_ITERATIONS)
     cipher = AES.new(key, AES.MODE_CBC, iv)
     consumed = len(header)
+    digest = hashlib.sha256(header)
     block = source.read(1024 * 1024)
     if not block:
         raise ValueError("empty encrypted library")
     while block:
         following = source.read(1024 * 1024)
+        digest.update(block)
         plain = cipher.decrypt(block)
         destination.write(plain if following else unpad(plain, AES.block_size))
         consumed += len(block)
         if progress:
             progress(consumed)
         block = following
+    return digest.hexdigest()
 
 
 def decrypt_with_fallback(blob: bytes, *, stuid: str, uispsw: str,

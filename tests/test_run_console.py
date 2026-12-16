@@ -55,6 +55,7 @@ class EmptyKeychain:
 
 class FakeGitHub:
     def __init__(self): self.dispatches = []; self.secrets = {}; self.variables = {}
+    def active_subscription_run(self): return None
     def repository_variable(self, name):
         return json.dumps({"version": 1, "providers": [PROVIDER]}) if name == "MODEL_PROVIDERS_JSON" else self.variables.get(name)
     def repository_secret_names(self): return {"LLM_TEST_API_KEY"}
@@ -91,6 +92,18 @@ class RunEndpointsTest(unittest.TestCase):
         self.assertEqual(request["inputs"]["course_ids"], "2,1")
         self.assertEqual(request["inputs"]["resummarize_sub_ids"], "20,11,10")
         self.assertEqual(request["inputs"]["lecture_order"], "newest")
+
+    def test_subscription_update_joins_active_check_or_dispatches_without_course_inputs(self):
+        update = RunRequest(kind="subscription")
+        self.gh.active_subscription_run = lambda: {"id": 123, "status": "pending"}
+        result = self.call("/api/local/runs", "POST", update)
+        self.assertEqual(result["existing_run_id"], 123)
+        self.assertEqual(self.gh.dispatches, [])
+        self.gh.active_subscription_run = lambda: None
+        self.call("/api/local/runs", "POST", update)
+        self.assertEqual(self.gh.dispatches, [("check.yml", {"ref": "main", "inputs": {}})])
+        with self.assertRaises(HTTPException):
+            self.call("/api/local/runs", "POST", RunRequest(kind="subscription", course_ids=["2"]))
 
     def test_titles_are_scoped_to_selected_courses(self):
         self.call("/api/local/runs", "POST", RunRequest(kind="titles", course_ids=["2"], provider="test", model="model"))

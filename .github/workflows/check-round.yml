@@ -172,6 +172,7 @@ jobs:
         timeout-minutes: 350
         env:
           ICOURSE_CHECK_ROUND: ${{ inputs.round_number }}
+          PUBLISH_CHECK_ROUND: ${{ inputs.round_number }}
           PUBLISH_NOTE_PROGRESS: "1"
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           StuId: ${{ secrets.STUID }}

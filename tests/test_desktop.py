@@ -133,6 +133,37 @@ def test_shell_available_while_desktop_library_unlocks(tmp_path):
         db.close()
 
 
+def test_hidden_desktop_retries_without_webkit_and_stops_on_exit(tmp_path, monkeypatch):
+    import threading
+    from local_web.state import RuntimeCredentials
+    monkeypatch.setattr("local_web.server.DESKTOP_SYNC_INTERVAL", 0.05)
+    state = RuntimeState(store=SettingsStore(tmp_path), credential_store=NoCredentials())
+    state.credentials = RuntimeCredentials("token", "student", "password")
+    db = DatabaseManager(tmp_path)
+    recovered = threading.Event()
+    exited, unexpected_sync = threading.Event(), threading.Event()
+
+    def sync(*args):
+        if exited.is_set():
+            unexpected_sync.set()
+        if not state.last_sync_error and not recovered.is_set():
+            raise OSError("disconnected")
+        recovered.set()
+        return {"unchanged": True}
+
+    try:
+        with patch.object(db, "sync", side_effect=sync):
+            app = create_app(state=state, database=db, startup_progress=lambda _: None)
+            with TestClient(app):
+                assert recovered.wait(3)
+            exited.set()
+            assert state.auto_update_state == "current"
+            assert not state.last_sync_error
+            assert not unexpected_sync.wait(0.15)
+    finally:
+        db.close()
+
+
 def test_keychain_timeout_does_not_abort_startup():
     import subprocess
     from local_web.keychain import MacOSKeychainStore

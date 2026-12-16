@@ -202,9 +202,9 @@ function _getCourses() {
            (SELECT ac.dept FROM all_courses ac
              WHERE ac.course_id = c.course_id
              ORDER BY term_sort_key(ac.term) DESC, ac.term DESC LIMIT 1) AS dept,
-           COUNT(CASE WHEN l.summary IS NOT NULL THEN 1 END) AS summary_count,
+           COUNT(CASE WHEN TRIM(l.summary, char(9)||char(10)||char(13)||' ') != '' THEN 1 END) AS summary_count,
            COUNT(l.sub_id) AS total_count,
-           MAX(l.processed_at) AS last_updated
+           MAX(CASE WHEN TRIM(l.summary, char(9)||char(10)||char(13)||' ') != '' THEN l.processed_at END) AS last_updated
     FROM courses c
     LEFT JOIN lectures l ON c.course_id = l.course_id
     GROUP BY c.course_id
@@ -256,7 +256,7 @@ function _getLectures(courseId) {
   });
   return rows.map((r) => {
     r.state = _deriveState(r);
-    r.has_summary = r.summary !== null;
+    r.has_summary = Boolean(r.summary?.trim());
     r.transcript_available = Boolean(String(r.transcript || '').trim());
     delete r.transcript;
     return r;

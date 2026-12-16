@@ -97,7 +97,22 @@ def _enumerate_lectures(client: ICourseClient, db: Database,
                 out.extend((course_id, title, lecture) for lecture in pending)
                 continue
             session_check(client)
-            detail = client.get_course_detail(course_id)
+            try:
+                detail = client.get_course_detail(course_id)
+            except Exception:
+                # A temporary course-list outage must not discard known work.
+                # No successful discovery is recorded for pause/term retirement.
+                if not os.environ.get("ICOURSE_CHECK_ROUND"):
+                    raise
+                cached = db.get_unprocessed_lectures(course_id)
+                if not cached:
+                    raise
+                emit("course_failed", course_id=course_id)
+                reporter.info(f"[订阅检查] 目录读取失败，按本地记录补齐 {len(cached)} 节，下次重新核对。")
+                title = (db.get_course(course_id) or {}).get("title") or course_id
+                for row in ordered_lectures(cached, config.LECTURE_ORDER):
+                    out.append((course_id, title, {k: row[k] for k in ("sub_id", "sub_title", "date")}))
+                continue
             course_title = detail["title"]
             teacher = detail["teacher"]
             lectures = detail["lectures"]
@@ -269,6 +284,7 @@ def _crawl_semester_catalog(client: ICourseClient, db: Database,
             )
         except Exception as e:
             reporter.crawl_courses_failed(name, e)
+            continue
         reporter.info(f"  ({code}) → {expected} API courses, "
                       f"{len(rows)} fetched")
 
@@ -298,7 +314,7 @@ def run():
         if queue:
             client = ICourseClient(login_with_retry())
             result = drive_supervised_lectures(client, db, reporter, queue, _check_session,
-                                               deadline=batch.deadline)
+                                               deadline=batch.deadline, checkpoint=batch.checkpoint)
             batch.finish(queue, *result)
         else:
             reporter.info("没有需要续跑的课次。")
@@ -346,8 +362,9 @@ def run():
         reporter.run_footer()
         return
     if batch:
+        all_lectures = batch.prioritize(all_lectures)
         result = drive_supervised_lectures(client, db, reporter, all_lectures, _check_session,
-                                           deadline=batch.deadline)
+                                           deadline=batch.deadline, checkpoint=batch.checkpoint)
         batch.finish(all_lectures, *result)
     else:
         drive_supervised_lectures(client, db, reporter, all_lectures, _check_session)

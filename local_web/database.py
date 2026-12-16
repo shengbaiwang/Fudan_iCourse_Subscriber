@@ -15,6 +15,7 @@ from src.data.crypto_box import decrypt, decrypt_stream, derive_new_password, en
 from src.data.departments import normalize_department
 from src.data.terms import normalize_term, term_sort_key
 from src.data.sharder import reassemble_database
+from src.runtime.check_round import CHECK_META
 
 from .github_client import DataManifest, GitHubClient
 from .state import RuntimeCredentials, default_cache_dir, default_config_dir
@@ -148,21 +149,27 @@ class DatabaseManager:
                     os.fchmod(target.fileno(), 0o600)
                     total = max(1, os.fstat(source.fileno()).st_size)
                     report = (lambda n: progress(n * 100 // total)) if progress else None
-                    decrypt_stream(source, target, password=password, progress=report)
+                    digest = decrypt_stream(source, target, password=password, progress=report)
                     target.seek(0)
                     if not is_sqlite(target.read(16)):
                         raise ValueError("本地加密资料库无法解锁，请重新同步")
                 next_db.replace(self.db_path)
             finally:
                 next_db.unlink(missing_ok=True)
+            # A retiring backend can replace both files while a new one is
+            # decrypting the previous inode. Never label old bytes as current.
+            # Older, unbound mirrors remain readable offline and refresh once.
+            self.commit_sha = None
             try:
                 state = json.loads(self.persistent_state_path.read_text("utf-8"))
-                self.commit_sha = str(state.get("commit_sha") or "") or None
-            except (OSError, ValueError, TypeError):
-                self.commit_sha = None
+                if isinstance(state, dict) and state.get("encrypted_sha256") == digest:
+                    self.commit_sha = str(state.get("commit_sha") or "") or None
+            except (OSError, ValueError):
+                pass
             return True
 
-    def _persist_encrypted(self, credentials: RuntimeCredentials, source: Path | None = None) -> None:
+    def _persist_encrypted(self, credentials: RuntimeCredentials, source: Path | None = None,
+                           *, commit_sha: str | None = None) -> None:
         source = source or self.db_path
         if not source.is_file():
             raise DatabaseNotReady("没有可持久化的数据库")
@@ -172,21 +179,26 @@ class DatabaseManager:
             temporary = Path(target.name)
             try:
                 with source.open("rb") as stream:
-                    encrypt_stream(stream, target, password=password)
+                    digest = encrypt_stream(stream, target, password=password)
                 target.close()
                 temporary.replace(self.persistent_db_path)
             finally:
                 temporary.unlink(missing_ok=True)
-        state_temp = self.persistent_state_path.with_suffix(".tmp")
-        state_temp.write_text(
-            json.dumps({"commit_sha": self.commit_sha or ""}, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
-        try:
-            os.chmod(state_temp, 0o600)
-        except OSError:
-            pass
-        state_temp.replace(self.persistent_state_path)
+        state = {"commit_sha": self.commit_sha if commit_sha is None else commit_sha,
+                 "encrypted_sha256": digest}
+        self._replace_bytes(self.persistent_state_path, (json.dumps(state) + "\n").encode())
+
+    @staticmethod
+    def _replace_bytes(path: Path, data: bytes) -> None:
+        # Temporary names must be private to each app instance.
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as target:
+            temporary = Path(target.name)
+            try:
+                target.write(data)
+                target.close()
+                temporary.replace(path)
+            finally:
+                temporary.unlink(missing_ok=True)
 
     def _cached_blob(self, client: GitHubClient, sha: str) -> tuple[Path, bool]:
         self.blob_dir.mkdir(parents=True, exist_ok=True)
@@ -194,9 +206,7 @@ class DatabaseManager:
         if path.is_file():
             return path, False
         data = client.blob(sha)
-        temp = path.with_suffix(".tmp")
-        temp.write_bytes(data)
-        temp.replace(path)
+        self._replace_bytes(path, data)
         return path, True
 
     def accept_run_note(self, source: Path, sub_id: str, credentials: RuntimeCredentials) -> None:
@@ -372,10 +382,11 @@ class DatabaseManager:
                     conn.execute("CREATE TABLE local_deletions "
                                  "(course_id TEXT NOT NULL, sub_id TEXT NOT NULL, PRIMARY KEY(course_id,sub_id))")
                     conn.executemany("INSERT INTO local_deletions VALUES (?,?)", pending)
+            # A failed disk write must not make the next poll skip this commit.
+            self._persist_encrypted(credentials, next_db, commit_sha=manifest.commit_sha)
             next_db.replace(self.db_path)
             self.revision += 1
             self.commit_sha = manifest.commit_sha
-            self._persist_encrypted(credentials)
             return {
                 **self.stats(),
                 "downloaded_blobs": downloaded,
@@ -405,9 +416,22 @@ class DatabaseManager:
         with closing(self._connect()) as db:
             courses = db.execute("SELECT COUNT(*) FROM courses").fetchone()[0]
             lectures = db.execute("SELECT COUNT(*) FROM lectures").fetchone()[0]
-            ready = db.execute(
-                "SELECT COUNT(*) FROM lectures WHERE summary IS NOT NULL"
-            ).fetchone()[0]
+            ready, latest = db.execute(
+                "SELECT COUNT(*), MAX(processed_at) FROM lectures "
+                "WHERE TRIM(summary, char(9)||char(10)||char(13)||' ') != ''"
+            ).fetchone()
+            check = None
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone():
+                row = db.execute("SELECT value FROM meta WHERE key=?", (CHECK_META,)).fetchone()
+                if row:
+                    try:
+                        info = json.loads(row[0])
+                        if isinstance(info, dict) and "completed" in info:
+                            check = {k: info.get(k) for k in (
+                                "run_id", "round", "used", "completed", "failed", "waiting",
+                                "remaining", "updated_at", "final", "resume")}
+                    except (ValueError, TypeError):
+                        pass
             failed = db.execute(
                 "SELECT COUNT(*) FROM lectures WHERE error_stage IS NOT NULL AND error_stage != 'no_video'"
             ).fetchone()[0]
@@ -417,6 +441,8 @@ class DatabaseManager:
             "courses": courses,
             "lectures": lectures,
             "ready": ready,
+            "latest_note_at": latest,
+            "subscription_check": check,
             "failed": failed,
         }
 
@@ -437,8 +463,8 @@ class DatabaseManager:
                        ORDER BY term_sort_key(ac.term) DESC, ac.term DESC LIMIT 1
                    ), '') AS dept,
                    COUNT(l.sub_id) AS total_count,
-                   SUM(CASE WHEN l.summary IS NOT NULL THEN 1 ELSE 0 END) AS summary_count,
-                   MAX(l.processed_at) AS last_updated
+                   COUNT(CASE WHEN TRIM(l.summary, char(9)||char(10)||char(13)||' ') != '' THEN 1 END) AS summary_count,
+                   MAX(CASE WHEN TRIM(l.summary, char(9)||char(10)||char(13)||' ') != '' THEN l.processed_at END) AS last_updated
             FROM courses c
             LEFT JOIN lectures l ON l.course_id = c.course_id
             GROUP BY c.course_id, c.title, c.teacher
@@ -448,8 +474,8 @@ class DatabaseManager:
             SELECT c.course_id, c.title, c.teacher,
                    '' AS term, '' AS dept,
                    COUNT(l.sub_id) AS total_count,
-                   SUM(CASE WHEN l.summary IS NOT NULL THEN 1 ELSE 0 END) AS summary_count,
-                   MAX(l.processed_at) AS last_updated
+                   COUNT(CASE WHEN TRIM(l.summary, char(9)||char(10)||char(13)||' ') != '' THEN 1 END) AS summary_count,
+                   MAX(CASE WHEN TRIM(l.summary, char(9)||char(10)||char(13)||' ') != '' THEN l.processed_at END) AS last_updated
             FROM courses c
             LEFT JOIN lectures l ON l.course_id = c.course_id
             GROUP BY c.course_id, c.title, c.teacher
@@ -476,7 +502,7 @@ class DatabaseManager:
                        {"ppt_warning" if "ppt_warning" in columns else "NULL AS ppt_warning"},
                        {"transcript_source" if "transcript_source" in columns else "NULL AS transcript_source"},
                        {"recording_duration" if "recording_duration" in columns else "NULL AS recording_duration"},
-                       CASE WHEN summary IS NOT NULL THEN 1 ELSE 0 END AS has_summary,
+                       CASE WHEN TRIM(summary, char(9)||char(10)||char(13)||' ') != '' THEN 1 ELSE 0 END AS has_summary,
                        CASE WHEN TRIM(COALESCE(transcript, '')) != ''
                             THEN 1 ELSE 0 END AS transcript_available
                 FROM lectures WHERE course_id = ?

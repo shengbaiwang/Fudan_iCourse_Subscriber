@@ -260,6 +260,15 @@ class Database:
             ).fetchall()
         return {row["sub_id"] for row in rows}
 
+    def get_material_waits(self) -> set[str]:
+        """Identify repeated probes without loading the transcripts into memory."""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT sub_id FROM lectures WHERE processed_at IS NULL "
+                "AND error_stage IN ('no_video', 'video_access', 'video', 'process_timeout')"
+            )
+            return {row["sub_id"] for row in rows}
+
     def get_exhausted_sub_ids(self, course_id: str, max_errors: int = 3) -> set[str]:
         """Compatibility alias for callers using the former permanent gate."""
         return self.get_deferred_sub_ids(course_id)

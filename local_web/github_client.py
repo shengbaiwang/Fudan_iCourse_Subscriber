@@ -179,6 +179,12 @@ class GitHubClient:
             for run in data.get("workflow_runs", [])
         ]
 
+    def active_subscription_run(self) -> dict | None:
+        data = self._json(f"{self._repo_path}/actions/workflows/check.yml/runs?branch=main&per_page=30")
+        return next((run for run in data["workflow_runs"]
+                     if run.get("status") in {"in_progress", "queued", "pending", "requested", "waiting"}
+                     and not run.get("conclusion")), None)
+
     def dispatch_workflow(
         self,
         workflow: str,

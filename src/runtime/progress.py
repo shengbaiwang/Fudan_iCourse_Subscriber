@@ -14,6 +14,10 @@ def emit(kind: str, **values) -> None:
 
 def note_saved(db, sub_id: str) -> None:
     emit("note", sub_id=sub_id)
+    publish_checkpoint(db)
+
+
+def publish_checkpoint(db) -> None:
     if os.environ.get("PUBLISH_NOTE_PROGRESS") == "1":
         try:
             from scripts.publish_progress import publish_database

@@ -1,5 +1,6 @@
 """An unsubscribed course can be deleted without local notes resurrecting it."""
 import sqlite3
+from contextlib import closing
 from unittest.mock import Mock, patch
 
 import pytest
@@ -54,6 +55,68 @@ def sync_remote(manager, path, root, commit):
         tuple(BlobEntry(item["name"], f"{item['name']}:{commit}", 0) for item in index["shards"]))
     client.blob.side_effect = lambda sha: blobs[sha.split(":")[0]]
     manager.sync(client, "data", CREDS)
+
+
+def test_empty_completion_is_not_the_latest_note_or_a_ready_lecture(tmp_path):
+    manager = DatabaseManager(tmp_path / "cache")
+    try:
+        populate(manager.db_path)
+        with closing(sqlite3.connect(manager.db_path)) as db, db:
+            db.execute("UPDATE lectures SET processed_at='2026-10-01'")
+            db.execute("UPDATE lectures SET processed_at='2026-10-02',summary=? WHERE sub_id='11'", (" \t\n",))
+        assert manager.stats()["latest_note_at"] == "2026-10-01"
+        assert manager.stats()["ready"] == 2
+        course = next(row for row in manager.courses() if row["course_id"] == "1")
+        assert course["summary_count"] == 1 and course["last_updated"] == "2026-10-01"
+        assert not next(row for row in manager.lectures("1") if row["sub_id"] == "11")["has_summary"]
+    finally:
+        manager.close()
+
+
+def test_relaunch_during_sync_does_not_pair_old_notes_with_new_commit(tmp_path):
+    writer = DatabaseManager(tmp_path / "cache")
+    reader = DatabaseManager(tmp_path / "cache")
+    try:
+        populate(writer.db_path)
+        writer.commit_sha = "old"
+        writer._persist_encrypted(CREDS)
+        incoming = Database(str(writer.db_path))
+        incoming.insert_lecture("21", "2", "下一节", "2026-10-02")
+        incoming.update_summary("21", "新笔记", "test/model")
+        incoming.mark_processed("21")
+        incoming.conn.close()
+        writer.commit_sha = "new"
+
+        def replace_during_decrypt(_percent):
+            writer._persist_encrypted(CREDS)
+
+        assert reader.unlock_persistent(CREDS, progress=replace_during_decrypt)
+        assert reader.lecture("21") is None
+        assert reader.commit_sha is None
+        sync_remote(reader, writer.db_path, tmp_path, "new")
+        assert reader.lecture("21")["summary"] == "新笔记"
+        assert reader.commit_sha == "new"
+        assert reader.unlock_persistent(CREDS) and reader.commit_sha == "new"
+        reader.persistent_state_path.write_text('{"commit_sha":"new"}')
+        assert reader.unlock_persistent(CREDS) and reader.commit_sha is None
+        assert reader.lecture("21")["summary"] == "新笔记"
+    finally:
+        writer.close()
+        reader.close()
+
+
+def test_failed_persistence_does_not_suppress_a_retry(tmp_path):
+    manager = DatabaseManager(tmp_path / "cache")
+    try:
+        source = tmp_path / "source.db"
+        populate(source)
+        with patch.object(manager, "_persist_encrypted", side_effect=OSError("disk full")), pytest.raises(OSError):
+            sync_remote(manager, source, tmp_path, "new")
+        assert manager.commit_sha is None and not manager.db_path.exists()
+        sync_remote(manager, source, tmp_path, "new")
+        assert manager.commit_sha == "new" and manager.lecture("10")
+    finally:
+        manager.close()
 
 
 @pytest.fixture

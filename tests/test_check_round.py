@@ -81,7 +81,19 @@ def test_real_rotation_and_clock_stop_then_resume_without_rescan(check, monkeypa
     main._crawl_semester_catalog.assert_not_called()
 
 
-def test_only_owning_final_publish_transfers_queue_and_drops_unsubscribed(check, monkeypatch, tmp_path):
+def test_list_outage_only_uses_due_known_work_and_still_requires_discovery(check, monkeypatch):
+    db, client = check
+    main._enumerate_lectures(client, db, Mock())
+    db.update_error("a2", "summarize", "retry later")
+    db.update_summary("b3", "笔记", "test")
+    db.mark_processed("b3")
+    monkeypatch.setattr(config, "AUTO_CHECK_PAUSES", {"a": "pending-scan"})
+    client.get_course_detail.side_effect = OSError("offline")
+    assert ids(main._enumerate_lectures(client, db, Mock())) == ["a3", "a1", "b2", "b1"]
+    assert not db.read_meta(main.PAUSE_SCANS_META)
+
+
+def test_only_owning_publish_transfers_queue_and_drops_unsubscribed(check, monkeypatch, tmp_path):
     db, client = check
     queue = main._enumerate_lectures(client, db, Mock())
     CheckRound(db, Mock()).finish(queue, 0, 0)
@@ -165,3 +177,53 @@ def test_continuation_survives_encrypted_shards_and_ends_at_midnight(check, monk
         assert not next_day.limit_reached()
     finally:
         second.conn.close()
+
+
+def test_material_rechecks_have_a_turn_without_blocking_fresh_work(check, monkeypatch):
+    db, client = check
+    queue = main._enumerate_lectures(client, db, Mock())
+    for sid in ('a3', 'a2', 'b3'):
+        db.update_error(sid, 'video_access', '没有转录')
+    for i in range(8):
+        sid = f'new{i}'
+        db.insert_lecture(sid, 'c', sid, '2026-01-01')
+        queue.append(('c', '第三门', {'sub_id': sid}))
+    first = CheckRound(db, Mock())
+    ordered = first.prioritize(queue)
+    assert not {'a3', 'a2', 'b3'}.intersection(ids(ordered)[:8])
+    assert ids(ordered)[8:10] == ['a3', 'a2']
+    assert sorted(ids(ordered)) == sorted(ids(queue))
+    first.finish(ordered, 7, 3)
+    # A new workflow rediscovers eligibility and rotates untouched material first.
+    monkeypatch.setenv('GITHUB_RUN_ID', 'next')
+    again = CheckRound(db, Mock()).prioritize(queue)
+    assert ids(again)[8] == 'b3'
+    assert ids(again)[:3] == ['new5', 'new6', 'new7']
+
+
+def test_interim_checkpoint_reports_progress_but_cannot_authorize_next_job(check, monkeypatch, tmp_path):
+    db, client = check
+    queue = main._enumerate_lectures(client, db, Mock())
+    first = CheckRound(db, Mock())
+    row = {'error_stage': 'video_access'}
+    assert not first.checkpoint(queue, 0, 1, row)
+    first.last_checkpoint -= 601
+    assert first.checkpoint(queue, 0, 2, row)
+    assert first.checkpoint(queue, 1, 2, {'summary': '笔记'})
+    monkeypatch.setenv('PUBLISH_CHECK_ROUND', '1')
+    remote = Database(str(tmp_path / 'remote.db'))
+    try:
+        merge(db.db_path, remote.db_path)
+        state = json.loads(remote.read_meta(CHECK_META))
+        assert (state['used'], state['completed'], state['failed'], state['waiting']) == (1, 1, 2, 2)
+        assert state['remaining'] == 3 and not state['final'] and not state['resume']
+        monkeypatch.setenv('ICOURSE_CHECK_ROUND', '2')
+        with pytest.raises(ValueError, match='上一轮进度'):
+            CheckRound(remote, Mock())
+        first.finish(queue, 1, 2)
+        merge(db.db_path, remote.db_path)
+        second = CheckRound(remote, Mock())
+        assert second.used == 1
+        assert ids(second.resume_queue(['a', 'b'])) == ids(queue)[3:]
+    finally:
+        remote.conn.close()

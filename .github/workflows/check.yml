@@ -2,8 +2,9 @@ name: iCourse Check
 
 on:
   schedule:
-    # Every day at 00:01 Beijing time (UTC+8), or 16:01 UTC the previous day.
-    - cron: "1 16 * * *"
+    # Two chances to pick up work (00:17 and 12:17 UTC+8). Both share
+    # the same concurrency group and daily four-round budget.
+    - cron: "17 4,16 * * *"
   workflow_dispatch:
 
 permissions:

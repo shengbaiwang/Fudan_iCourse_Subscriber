@@ -135,6 +135,13 @@ def migrate_processing_backoff(conn, schema: str = "main") -> None:
         conn.execute(f"INSERT INTO {schema}.meta (key,value) VALUES (?,?)", (key, "1"))
     conn.execute(f"UPDATE {schema}.lectures SET retry_after=NULL "
                  "WHERE error_stage IN ('no_video','video','video_access','process_timeout')")
+    # Older workers marked silence and video-only lectures as processed.
+    # Repair both sides before a publish so a stale timestamp cannot win
+    # the merge and permanently exclude a lecture without a note.
+    conn.execute(f"""UPDATE {schema}.lectures SET processed_at=NULL, summary=NULL,
+                     error_stage=COALESCE(error_stage,'no_video')
+                     WHERE processed_at IS NOT NULL
+                     AND TRIM(COALESCE(summary,''),char(9)||char(10)||char(13)||' ')=''""")
 
 
 def migrate_summary_versions_table(conn, schema: str = "main") -> None:

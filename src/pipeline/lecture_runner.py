@@ -88,6 +88,13 @@ class LectureRunner:
         if transcript is None:
             # _get_transcript already logged + persisted the skip reason.
             return None
+        if not transcript.strip():
+            transcript, transcript_segments = self._official_video_fallback(sub_id)
+            if not transcript:
+                self._release_audio(sub_id)
+                self._db.update_error(sub_id, "no_video", self._availability_message(
+                    sub_id, "录音没有可用文字，等待材料更新"))
+                return None
 
         # Read the primary material first. Optional slides must not delay
         # the official-transcript fallback or waste OCR on empty lectures.
@@ -117,13 +124,6 @@ class LectureRunner:
             self._ppt.prefetch_and_ocr(self._client, next_course, next_sub)
 
         # ── Phase F — bucketed-prompt LLM summary ──────────────────────
-        if not transcript.strip():
-            self._reporter.info("    Empty transcript, skipping summary.")
-            self._release_audio(sub_id)
-            self._db.mark_processed(sub_id)
-            self._db.clear_error(sub_id)
-            return None
-
         summary = self._summarize(
             sub_id, course_title, transcript, transcript_segments,
         )
@@ -175,7 +175,7 @@ class LectureRunner:
     def _has_summary(existing: dict | None) -> bool:
         return bool(
             existing
-            and existing.get("summary")
+            and (existing.get("summary") or "").strip()
         )
 
     def prefetch_first(self, course_id: str, sub_id: str) -> None:
@@ -209,7 +209,7 @@ class LectureRunner:
         prefetching from spending a download slot (and a full lecture of
         bandwidth) on audio that would just be killed in Phase H."""
         existing = self._db.get_lecture(sub_id)
-        if existing and existing.get("transcript") and existing.get("transcript_source") == "asr":
+        if existing and (existing.get("transcript") or "").strip() and existing.get("transcript_source") == "asr":
             return False
         if config.USE_OFFICIAL_TRANSCRIPT or (existing or {}).get("transcript_source") == "official":
             try:
@@ -247,7 +247,7 @@ class LectureRunner:
         The official-first preference and unavailable-video fallback both
         use whatever official text iCourse supplies, without an integrity gate.
         """
-        if existing and existing.get("transcript") and existing.get("transcript_source") == "asr":
+        if existing and (existing.get("transcript") or "").strip() and existing.get("transcript_source") == "asr":
             self._reporter.info(
                 f"    Transcript exists "
                 f"({len(existing['transcript'])} chars), "
@@ -325,9 +325,11 @@ class LectureRunner:
                 handle.path, handle.process, handle.stderr_chunks,
             )
         except NoAudioStreamError as e:
+            fallback = self._official_video_fallback(sub_id)
+            if fallback[0] is not None:
+                return fallback
             self._reporter.info(f"    [SKIP] Video-only (no audio stream): {e}")
-            self._db.update_error(sub_id, "transcribe", str(e))
-            self._db.mark_processed(sub_id)
+            self._db.update_error(sub_id, "no_video", self._availability_message(sub_id, str(e)))
             self._release_audio(sub_id)
             return None, None
         except IncompleteAudioError as e:
@@ -391,6 +393,8 @@ class LectureRunner:
             # The prompt asks the model to lead with `# <title>`, so one call
             # yields both summary and title (saves a second API request).
             ai_title, body = split_generated_title(summary)
+            if not body.strip():
+                raise ValueError("笔记正文为空，稍后重试")
             self._db.update_summary(sub_id, body, model_used)
             self._save_ai_title(sub_id, ai_title, course_title, transcript, kept_pages)
             return body
